@@ -223,7 +223,7 @@ import dashboard_update
 
 # ============== ВЕРСИЯ ПАНЕЛИ ==============
 # Version of the loaded source. The updater also uses it to validate the release tag.
-_VERSION_FALLBACK = "1.4.9"
+_VERSION_FALLBACK = "1.4.10"
 _DASHBOARD_SOURCE_SHA256 = ""
 _DASHBOARD_BUILD = ""
 if not getattr(sys, "frozen", False):
@@ -13798,7 +13798,8 @@ XKEEN_TEMPLATE = r"""<!doctype html>
         </div>
         <label for="ru-vpn-domains">Домены .ru, по одному на строку</label>
         <textarea id="ru-vpn-domains" name="domains" rows="4" style="width: 100%;" placeholder="site.ru">{{ targets.ru_vpn_domains | join('\n') }}</textarea>
-        <p><label><input type="checkbox" name="subdomains" value="1" {% if targets.ru_vpn_subdomains %}checked{% endif %}> Включая поддомены</label></p>
+        <p><label><input type="checkbox" name="subdomains" value="1" aria-describedby="ru-vpn-subdomains-hint" {% if not targets.ru_vpn_domains or targets.ru_vpn_subdomains %}checked{% endif %}> Включая поддомены</label></p>
+        <p id="ru-vpn-subdomains-hint" class="subtitle">Рекомендуется для сайтов с CDN на поддоменах. Для Пикабу достаточно <code>pikabu.ru</code>. Настройка действует на весь список.</p>
         <div style="display: flex; gap: 8px 16px; align-items: center; flex-wrap: wrap; margin-bottom: 8px;">
           <div>
         <label for="ru-vpn-tag">Основной VPN-выход</label>
@@ -20937,12 +20938,13 @@ function _formatBytes(b) {
 }
 
 const RU_VPN_PRESETS = {
-  pikabu: ['pikabu.ru', 'cs6.pikabu.ru', 'cs16.pikabu.ru', 'cs19.pikabu.ru'],
+  pikabu: { domain: 'pikabu.ru', cdn: ['cs6.pikabu.ru', 'cs16.pikabu.ru', 'cs19.pikabu.ru'] },
 };
 
 function addRuVpnPreset(name) {
   const domains = document.getElementById('ru-vpn-domains');
-  const preset = RU_VPN_PRESETS[name];
+  const { domain, cdn } = RU_VPN_PRESETS[name];
+  const preset = domains.form.elements.subdomains.checked ? [domain] : [domain, ...cdn];
   const current = domains.value.trimEnd();
   const existing = new Set(current.split(/[\s,]+/).map(domain => domain.toLowerCase().replace(/\.$/, '')));
   const missing = preset.filter(domain => !existing.has(domain));

@@ -146,6 +146,15 @@ def main():
         assert "addRuVpnPreset('pikabu')" in html
         assert 'id="ru-vpn-save-status" class="subtitle" role="status"' in html
         assert 'placeholder="site.ru"></textarea>' in html
+        assert 'aria-describedby="ru-vpn-subdomains-hint" checked' in html
+        checkbox = next(line for line in D.XKEEN_TEMPLATE.splitlines()
+                        if 'aria-describedby="ru-vpn-subdomains-hint"' in line)
+        with D.app.app_context():
+            from flask import render_template_string
+            settings = {"ru_vpn_domains": ["example.ru"], "ru_vpn_subdomains": False}
+            assert "checked" not in render_template_string(checkbox, targets=settings)
+            settings["ru_vpn_subdomains"] = True
+            assert "checked" in render_template_string(checkbox, targets=settings)
         assert 'href="#ru-vpn-exceptions"' in html
 
     print("test_ru_vpn_exceptions: OK")
