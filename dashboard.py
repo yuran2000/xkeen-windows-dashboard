@@ -223,7 +223,7 @@ import dashboard_update
 
 # ============== ВЕРСИЯ ПАНЕЛИ ==============
 # Version of the loaded source. The updater also uses it to validate the release tag.
-_VERSION_FALLBACK = "1.4.11"
+_VERSION_FALLBACK = "1.4.12"
 _DASHBOARD_SOURCE_SHA256 = ""
 _DASHBOARD_BUILD = ""
 if not getattr(sys, "frozen", False):
@@ -13081,7 +13081,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 </style>
 <div class="topbar">
   <h1>🚦 XKeen <span class="tb-host" title="Управление XKeen на роутере через SSH · перед каждым изменением создаётся бэкап на роутере">· Keenetic {{ keenetic_settings.current.host }}:{{ keenetic_settings.current.port }}</span></h1>
-  <button type="button" class="tb-update" id="panel-update-check">Проверить обновление</button>
+  <button type="button" class="tb-update" id="panel-update-check" data-search-keywords="обновить панель обновление панели новая версия панели">Проверить обновление</button>
   <span class="topbar-actions">
     {% if not is_client_only %}<a href="/" class="tb-link" title="Локальный мониторинг xray/Caddy/портов на этом PC">← дашборд</a>{% endif %}
     <a href="javascript:restartDashboard()" class="tb-link" title="Перезапустить панель прямо отсюда — запрос на /api/xkeen/restart-dashboard, ~8 сек и обновление страницы. Если не сработает — откроется help с альтернативами.">🔄 рестарт</a>
@@ -13167,7 +13167,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   <div class="row" style="margin-top: 16px;">
     <div class="col">
       <div class="channel-card cc-primary">
-        <label class="col-header col-primary">🟢 Основное (PRIMARY) <a href="#help-scenarios" onclick="openHelpAnchor('help-scenarios'); return false;" style="font-size: 0.75em; color: #468; text-decoration: none; margin-left: 6px; font-weight: normal;" title="Открыть «🎯 Готовые сценарии настройки» в Помощи — там пошаговые рецепты для PRIMARY">❓ помощь</a></label>
+        <label class="col-header col-primary" data-search-keywords="выбрать основной сервер сменить основной канал назначить основное подключение">🟢 Основное (PRIMARY) <a href="#help-scenarios" onclick="openHelpAnchor('help-scenarios'); return false;" style="font-size: 0.75em; color: #468; text-decoration: none; margin-left: 6px; font-weight: normal;" title="Открыть «🎯 Готовые сценарии настройки» в Помощи — там пошаговые рецепты для PRIMARY">❓ помощь</a></label>
         <div class="channel-card-body">
           <select id="select-primary" style="width: 100%; padding: 7px; font-size: 0.95em; border: 1px solid #ccc; border-radius: 4px;">
             {% for grp in vless_option_groups %}
@@ -13744,7 +13744,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
               <div id="geoip-status-line" data-geoip-state="small-telegram" style="background: #fff3cd; border-left: 3px solid #f0c200; padding: 8px 10px; margin: 0 0 10px; font-size: 0.85em; color: #6a4900;">
                 ⚠️ В geoip.dat ({{ geoip_status.size_mb }} МБ) категория <code>telegram</code> есть, но файл заметно меньше обычной расширенной базы (больше 5 МБ) — похоже на урезанную сборку: части категорий сервисов в ней может не быть.
                 <div style="margin-top: 8px;">
-                  <button type="button" class="btn btn-sm" style="background:#4a4; color:#fff; margin: 2px;" onclick="installExtendedGeoip()" title="Если на роутере есть geoip_v2fly.dat (его ежедневно обновляет XKeen) — geoip.dat станет ссылкой на него; иначе база скачивается от Loyalsoldier (~18MB). Рабочий файл заменяется только после проверки нового, прежний сохраняется в .bak; если xray после замены не запустится — прежняя база вернётся автоматически.">📥 Установить / обновить расширенный geoip.dat</button>
+                  <button type="button" class="btn btn-sm" style="background:#4a4; color:#fff; margin: 2px;" data-search-keywords="расширенная геобаза гео айпи скачать установить telegram" onclick="installExtendedGeoip()" title="Если на роутере есть geoip_v2fly.dat (его ежедневно обновляет XKeen) — geoip.dat станет ссылкой на него; иначе база скачивается от Loyalsoldier (~18MB). Рабочий файл заменяется только после проверки нового, прежний сохраняется в .bak; если xray после замены не запустится — прежняя база вернётся автоматически.">📥 Установить / обновить расширенный geoip.dat</button>
                 </div>
               </div>
               {% else %}
@@ -13752,7 +13752,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
                 ⚠️ <strong>Требует расширенный <code>geoip.dat</code></strong> —
                 {% if not geoip_status.exists %}{% if geoip_status.is_link %}<code>geoip.dat</code> — ссылка на <code>{{ geoip_status.link_target }}</code>, но файла по ней нет.{% else %}файл <code>geoip.dat</code> на роутере не найден.{% endif %}{% elif geoip_status.has_telegram is sameas false %}в установленной базе ({{ geoip_status.size_mb }} МБ) нет категории сервиса <code>telegram</code>: это база «только страны».{% else %}установленная база ({{ geoip_status.size_mb }} МБ) слишком мала для расширенной — похоже, это база «только страны».{% endif %}
                 <div style="margin-top: 8px;">
-                  <button type="button" class="btn btn-sm" style="background:#4a4; color:#fff; margin: 2px;" onclick="installExtendedGeoip()" title="Если на роутере есть geoip_v2fly.dat (его ежедневно обновляет XKeen) — geoip.dat станет ссылкой на него; иначе база скачивается от Loyalsoldier (~18MB). Рабочий файл заменяется только после проверки нового, прежний сохраняется в .bak; если xray после замены не запустится — прежняя база вернётся автоматически.">📥 Установить / обновить расширенный geoip.dat</button>
+                  <button type="button" class="btn btn-sm" style="background:#4a4; color:#fff; margin: 2px;" data-search-keywords="расширенная геобаза гео айпи скачать установить telegram" onclick="installExtendedGeoip()" title="Если на роутере есть geoip_v2fly.dat (его ежедневно обновляет XKeen) — geoip.dat станет ссылкой на него; иначе база скачивается от Loyalsoldier (~18MB). Рабочий файл заменяется только после проверки нового, прежний сохраняется в .bak; если xray после замены не запустится — прежняя база вернётся автоматически.">📥 Установить / обновить расширенный geoip.dat</button>
                 </div>
               </div>
               {% endif %}
@@ -14410,7 +14410,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 
 <!-- ===== ADD OUTBOUND ===== -->
 <details class="section-collapsible">
-<summary><h2 class="sec-add">➕ Добавить новый outbound <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— vless:// URL или JSON-конфиг</span></h2></summary>
+<summary><h2 data-search-keywords="добавить сервер новый выход создать подключение импорт vless" class="sec-add">➕ Добавить новый outbound <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— vless:// URL или JSON-конфиг</span></h2></summary>
 <div class="card">
   <div style="text-align: right; margin: -6px 0 4px;"><a href="#help-add-outbound" onclick="openHelpAnchor('help-add-outbound'); return false;" style="font-size: 0.85em; color: #468; text-decoration: none; font-weight: normal;" title="Открыть тему справки «➕ Добавление outbound'ов»">❓ помощь</a></div>
   <div class="form-row">
@@ -14448,7 +14448,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 </details>
 
 <details class="section-collapsible">
-<summary><h2 class="sec-sync">📡 Обновить из подписки <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— provider sync</span></h2></summary>
+<summary><h2 data-search-keywords="импорт подписки загрузить подписку ссылка провайдер обновление subscription" class="sec-sync">📡 Обновить из подписки <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— provider sync</span></h2></summary>
 <div class="card">
   <div style="text-align: right; margin: -6px 0 4px;"><a href="#help-add-outbound" onclick="openHelpAnchor('help-add-outbound'); return false;" style="font-size: 0.85em; color: #468; text-decoration: none; font-weight: normal;" title="Открыть тему справки «➕ Добавление outbound'ов (sync с подписки)»">❓ помощь</a></div>
   <p class="subtitle" style="margin-top: 0;">
@@ -14530,17 +14530,17 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     Использовать перед экспериментами или для переезда на другой роутер.
   </p>
   <div style="margin-top: 12px;">
-    <button class="btn" onclick="saveSnapshotToDisk()">💾 Сохранить snapshot на диск</button>
+    <button class="btn" data-search-keywords="сделать резервную копию настроек резервная копия сохранить настройки сделать бэкап backup" onclick="saveSnapshotToDisk()">💾 Сохранить snapshot на диск</button>
     <span class="subtitle" style="margin-left: 8px;">→ без диалога, в <code>C:\xray-dashboard\backups\xkeen-snapshot-manual-&lt;ts&gt;.json</code></span>
   </div>
   <div style="margin-top: 8px;">
-    <a href="/api/xkeen/backup" class="btn btn-secondary" download style="font-size:0.85em;">📥 Скачать в Downloads (с диалогом)</a>
+    <a data-search-keywords="резервная копия скачать настройки скачать бэкап backup" href="/api/xkeen/backup" class="btn btn-secondary" download style="font-size:0.85em;">📥 Скачать в Downloads (с диалогом)</a>
     <span class="subtitle" style="margin-left: 8px;">альтернативный путь — файл <code>xkeen-snapshot-download-&lt;ts&gt;.json</code>, вне стандартной папки бэкапов</span>
   </div>
   <p class="subtitle" style="margin: 8px 0 0; color: #7a5500;">⚠ Snapshot содержит <code>watchdog.config</code> с токеном Telegram-бота (если он настроен) и <code>authorized_keys</code> — не передавать посторонним и не выкладывать.</p>
   <div style="margin-top: 12px;">
     <input type="file" id="restore-file" accept=".json" style="font-size: 0.9em;">
-    <button class="btn btn-warn" onclick="restoreSnapshot()">🔄 Восстановить из файла</button>
+    <button class="btn btn-warn" data-search-keywords="загрузить импортировать резервную копию бэкап backup snapshot восстановление настроек" onclick="restoreSnapshot()">🔄 Восстановить из файла</button>
     <span class="subtitle" style="margin-left: 8px;">⚠️ Перепишет конфиги. Предыдущие сохранятся как <code>*.bak-pre-restore-&lt;ts&gt;</code> на роутере.</span>
   </div>
 
@@ -14654,7 +14654,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   <form id="keenetic-settings-form" onsubmit="return false;">
     <div class="row" style="gap: 16px;">
       <div class="col" style="flex: 1 1 220px;">
-        <label class="lbl">IP роутера или hostname</label>
+        <label class="lbl" data-search-keywords="адрес роутера айпи адрес keenetic изменить адрес">IP роутера или hostname</label>
         <input type="text" name="host" value="{{ keenetic_settings.current.host or '' }}" placeholder="192.168.1.1" class="input-wide">
         {% if not keenetic_settings.overridden.host %}<small class="muted">из config_local.py</small>{% else %}<small class="ovr">⚙ override</small>{% endif %}
       </div>
@@ -14671,7 +14671,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     </div>
 
     <div style="margin-top: 12px;">
-      <label class="lbl">Путь к SSH-ключу (приватный ed25519 или rsa)</label>
+      <label class="lbl" data-search-keywords="закрытый ключ приватный ключ private key ссш">Путь к SSH-ключу (приватный ed25519 или rsa)</label>
       <input type="text" name="ssh_key" value="{{ keenetic_settings.current.ssh_key or '' }}" placeholder="C:\Users\<username>\.ssh\id_ed25519" class="input-wide" style="width: 100%;">
       <small class="muted">
         Если кнопка «Проверить связь» вернёт <code>Permission denied</code> — на роутере в
@@ -14719,7 +14719,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
       <br>Перед тем как заливать — покажет план: что есть, что будет создано, что перезаписано.
       При пустом списке панель добавит базовые выходы direct и block. После применения проверить журнал и выбрать основной канал.
     </p>
-    <button type="button" id="btn-bootstrap-preview" class="btn-primary" style="background:#36a; color:#fff;">📋 Показать план развёртывания</button>
+    <button type="button" data-search-keywords="настроить установить чистый новый роутер подготовка bootstrap развертывание" id="btn-bootstrap-preview" class="btn-primary" style="background:#36a; color:#fff;">📋 Показать план развёртывания</button>
     <span id="bootstrap-status" class="mono" style="margin-left: 10px; color: #666;"></span>
   </div>
 
@@ -14872,12 +14872,12 @@ echo OK</pre>
 
   <div class="btn-row" style="display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0;">
     <button type="button" class="btn-primary" style="background:#36a; color:#fff;" onclick="xkeenCmd('status')">📊 Статус XKeen</button>
-    <button type="button" class="btn-primary" style="background:#2a7; color:#fff;" onclick="xkeenCmd('restart')">▶️ Restart XKeen</button>
-    <button type="button" class="btn-primary" style="background:#e80; color:#fff;" title="Если xray завис: у XKeen-устройств пропал интернет/DNS, хотя xray вроде «запущен». Делает xkeen -stop → пауза 15с → xkeen -start. Пауза лечит затык :53, который обычный Restart не берёт. На ~25 сек прервётся VPN (и удалённый доступ через него), потом восстановится." onclick="xkeenCmd('restart-clean')">🔧 Restart XKeen с паузой</button>
+    <button type="button" class="btn-primary" style="background:#2a7; color:#fff;" data-search-keywords="рестарт перезапуск перезапустить xray иксрей" onclick="xkeenCmd('restart')">▶️ Restart XKeen</button>
+    <button type="button" class="btn-primary" style="background:#e80; color:#fff;" title="Если xray завис: у XKeen-устройств пропал интернет/DNS, хотя xray вроде «запущен». Делает xkeen -stop → пауза 15с → xkeen -start. Пауза лечит затык :53, который обычный Restart не берёт. На ~25 сек прервётся VPN (и удалённый доступ через него), потом восстановится." data-search-keywords="рестарт перезапуск перезапустить пауза xray" onclick="xkeenCmd('restart-clean')">🔧 Restart XKeen с паузой</button>
     <button type="button" class="btn-primary" style="background:#d35; color:#fff;" title="Аварийно остановить XKeen (xkeen -stop): снимает tproxy → интернет идёт НАПРЯМУЮ, без VPN. Возвращает интернет, если VPN сломался намертво. ⚠ Удалённый доступ через сам VPN (RDP/SSH/туннель) тоже прервётся. Включить обратно — Restart." onclick="xkeenCmd('stop')">⏹️ Остановить XKeen</button>
-    <button type="button" class="btn-primary" style="background:#74c; color:#fff;" title="Обновить xray-core до latest (включая pre-release)" onclick="xkeenCmd('update-xray')">🔄 Обновить Xray</button>
-    <button type="button" class="btn-primary" style="background:#74c; color:#fff;" title="Обновить geosite.dat и geoip.dat от v2fly community" onclick="xkeenCmd('update-geofile')">🌐 Обновить GeoFile</button>
-    <button type="button" class="btn-primary" style="background:#74c; color:#fff;" title="Обновить bash-обёртку xkeen до latest" onclick="xkeenCmd('update-xkeen')">🔄 Обновить XKeen</button>
+    <button type="button" class="btn-primary" style="background:#74c; color:#fff;" title="Обновить xray-core до latest (включая pre-release)" data-search-keywords="обновление скачать ядро иксрей xray core" onclick="xkeenCmd('update-xray')">🔄 Обновить Xray</button>
+    <button type="button" class="btn-primary" style="background:#74c; color:#fff;" title="Обновить geosite.dat и geoip.dat от v2fly community" data-search-keywords="гео файлы геобазы гео базы геоайпи геосайт скачать загрузка загрузить обновление update xkeen -ug" id="update-geofiles" onclick="xkeenCmd('update-geofile')">🌐 Обновить геофайлы (GeoFile)</button>
+    <button type="button" class="btn-primary" style="background:#74c; color:#fff;" title="Обновить bash-обёртку xkeen до latest" data-search-keywords="обновление скачать иксин икскин скрипт cli" onclick="xkeenCmd('update-xkeen')">🔄 Обновить XKeen</button>
     <span id="xkmgmt-status" class="mono" style="margin-left: 10px; color: #666; align-self: center;"></span>
   </div>
   <p style="font-size: 0.85em; color: #888; margin: 0;">
@@ -14916,7 +14916,7 @@ echo OK</pre>
         <li><strong>🔧 Restart XKeen с паузой</strong> — <code>xkeen -stop</code> → пауза 15с → <code>xkeen -start</code>. Когда xray завис (у XKeen-устройств пропал интернет/DNS, хотя xray «запущен»): пауза сбрасывает залипшие сокеты/conntrack и лечит затык DNS на <code>:53</code>, который обычный Restart не берёт. На ~25 сек VPN прервётся, потом восстановится.</li>
         <li><strong>⏹️ Остановить XKeen</strong> — <code>xkeen -stop</code>. Аварийная остановка: снимает tproxy → трафик идёт НАПРЯМУЮ, без VPN. Возвращает интернет, если VPN сломался намертво. ⚠ Удалённый доступ через сам VPN тоже прервётся. Включить обратно — Restart.</li>
         <li><strong>🔄 Обновить Xray</strong> — <code>xkeen -ux</code>. Обновляет <strong>прокси-движок</strong> (новые фичи xray, баг-фиксы VLESS/Reality, perf). Релиз раз в 1-3 месяца. Долго (1-2 мин).</li>
-        <li><strong>🌐 Обновить GeoFile</strong> — <code>xkeen -ug</code>. Обновляет <strong>списки доменов</strong>: <code>geosite.dat</code> + <code>geoip.dat</code> от <a href="https://github.com/v2fly/domain-list-community" target="_blank">v2fly community</a>. Релиз раз в 1-2 недели — туда добавляют новые AI/реклама/трекеры.</li>
+        <li><strong>🌐 Обновить геофайлы (GeoFile)</strong> — <code>xkeen -ug</code>. Обновляет <strong>списки доменов и IP-диапазонов</strong>: <code>geosite.dat</code> + <code>geoip.dat</code> от <a href="https://github.com/v2fly/domain-list-community" target="_blank">v2fly community</a>. Релиз раз в 1-2 недели — туда добавляют новые AI/реклама/трекеры.</li>
         <li><strong>🔄 Обновить XKeen</strong> — <code>xkeen -uk</code>. Обновляет <strong>сам менеджер</strong> (bash-скрипт). Редко (~раз в полгода).</li>
       </ul>
 
@@ -15104,7 +15104,7 @@ ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p {{ keenetic_se
   </div>
 
   <div style="margin: 12px 0;">
-    <button id="btn-diagnose" type="button" class="btn-primary" style="background:#c33; color:#fff;">🔬 Диагностика XKeen</button>
+    <button id="btn-diagnose" type="button" data-search-keywords="проверить работу роутера проверить состояние xkeen проверить конфигурацию" class="btn-primary" style="background:#c33; color:#fff;">🔬 Диагностика XKeen</button>
     <span style="margin-left: 8px; font-size: 0.85em; color: #888;">Запустит 13 проверок состояния (xray binary, configs, версия watchdog, geoip.dat, cron, curl/RCI, ...) и предложит auto-fix для каждой найденной проблемы.</span>
   </div>
 
@@ -15119,7 +15119,7 @@ ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p {{ keenetic_se
     </p>
     <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
       <input id="site-check-input" type="text" placeholder="instagram.com, x.com, rutracker.org" style="flex: 1; min-width: 260px; padding: 7px 10px; border: 1px solid #ccc; border-radius: 4px; font-size: 0.95em;">
-      <button id="btn-site-check" type="button" class="btn-primary">🔎 Проверить</button>
+      <button id="btn-site-check" type="button" data-search-keywords="почему не открывается сайт проверить доступность сайта" class="btn-primary">🔎 Проверить</button>
     </div>
     <p style="margin: 6px 0 0; font-size: 0.82em; color: #888;">Несколько доменов — через запятую (до 12). Проверка идёт с хоста панели, а не с роутера — чужого провайдера она не видит.</p>
     <div id="site-check-output" style="margin-top: 12px;"></div>
@@ -15182,7 +15182,7 @@ ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p {{ keenetic_se
 
 <!-- ===== TELEGRAM-БОТ ДЛЯ АЛЕРТОВ ===== -->
 <details class="section-collapsible">
-<summary><h2 class="sec-tg">🤖 Telegram-бот для алертов <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— уведомления о переключениях watchdog и падениях каналов</span></h2></summary>
+<summary><h2 class="sec-tg" data-search-keywords="настроить уведомления в телеграме включить оповещения в телеграм бот">🤖 Telegram-бот для алертов <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— уведомления о переключениях watchdog и падениях каналов</span></h2></summary>
 <div class="card">
   <p class="subtitle" style="margin-top: 0;">
     Watchdog шлёт в Telegram сообщения о важных событиях: переключение PRIMARY↔FAILOVER,
@@ -16130,6 +16130,9 @@ Use this token to access the HTTP API:
       <p>GeoIP-категория матчит по <strong>IP-диапазонам</strong> из <code>geoip.dat</code>. Секция «🌍 GeoIP-категории» находится в канале <strong>«📱 Зарубежные сервисы»</strong>. Watchdog генерирует <strong>отдельное правило</strong> <code>"ip": ["geoip:telegram"]</code> с тем же outboundTag, что у доменного правила этого канала (и с тем же kill-switch через FOREIGN_FAIL_BLOCK).</p>
       <p><strong>Когда использовать</strong>: если приложение «зависает на Connecting», а тот же сервис через браузер работает — это IP-only-проблема. Добавить категорию (обычно <code>telegram</code>) → трафик пойдёт через канал «Зарубежные сервисы» по IP.</p>
       <p><strong>Какие категории сервисов есть в geoip.dat</strong>: <code>telegram</code>, <code>cloudflare</code>, <code>google</code>, <code>facebook</code>, <code>twitter</code>, <code>netflix</code>, <code>fastly</code>, <code>cloudfront</code> (плюс страны: <code>ru</code>, <code>us</code>, <code>cn</code> и т.д., и <code>private</code>). Категории <code>discord</code> в geoip.dat нет ни в одной базе — Discord направляется доменными правилами (пресет и v2fly-категория <code>discord</code>).</p>
+
+      <h4>Где обновить геофайлы</h4>
+      <p>В разделе <b>Обслуживание → Управление XKeen</b> есть кнопка <a href="#update-geofiles" onclick="openHelpAnchor('update-geofiles'); return false;">Обновить геофайлы (GeoFile)</a>. Она запускает на роутере обновление доменных и IP-баз из источников, настроенных в XKeen.</p>
 
       <h4>🌍 GeoIP-категории — какая база geoip.dat нужна</h4>
       <p>Категории сервисов есть только в <strong>расширенной</strong> базе <code>geoip.dat</code>. XKeen 2.0 сам <strong>ежедневно обновляет</strong> базы (<code>xkeen -ug</code> по расписанию), и расширенная база обычно уже стоит — отдельно ничего ставить не нужно.</p>
@@ -23041,7 +23044,14 @@ async function makeSiteReachable(btn) {
     search.setAttribute('aria-controls', results.id);
     aside.appendChild(results);
 
-    const normalize = text => text.toLowerCase().replace(/\u0451/g, 'е').replace(/\s+/g, ' ').trim();
+    const normalize = text => text.toLowerCase().replace(/\u0451/g, 'е').replace(/[-–—\s]+/g, ' ').trim();
+    const queryFillers = new Set(['где', 'как', 'можно', 'мне', 'нужно', 'пожалуйста', 'ли', 'саму',
+                                  'в', 'на', 'к', 'по', 'для', 'и', 'у', 'с', 'во', 'со']);
+    function searchQuery(text) {
+      const terms = normalize(text).match(/\.?[\p{L}\p{N}]+(?:[._][\p{L}\p{N}]+)*/gu) || [];
+      const meaningful = terms.filter(word => !queryFillers.has(word));
+      return (meaningful.length ? meaningful : terms).join(' ');
+    }
     const pageTitle = new Map();
     items.forEach(item => {
       pageTitle.set(String(item.idx), item.title);
@@ -23051,12 +23061,13 @@ async function makeSiteReachable(btn) {
     function buildSearchIndex() {
       const index = [];
       const headings = 'h2,h3,h4,h5,summary,[data-xk-sub]';
-      for (const pg of main.querySelectorAll('.xk-page')) {
+      for (const pg of body.querySelectorAll('.topbar, .xk-page')) {
         const page = pg.dataset.page;
         const help = !!pg.querySelector('details.help-section');
-        const section = pageTitle.get(page) || '';
+        const section = page === undefined ? 'Шапка панели' : (pageTitle.get(page) || '');
         const seen = new Set();
-        const selector = headings + (help ? ',p,li,td,pre,dt,dd' : ',label,button,a.btn,.subtitle,[aria-label]');
+        const selector = page === undefined ? '[data-search-keywords]' :
+          headings + (help ? ',p,li,td,pre,dt,dd' : ',label,button,a.btn,.subtitle,[aria-label]');
         for (const el of pg.querySelectorAll(selector)) {
           // Формы содержат значения подписок и имен устройств. Индексировать только подпись.
           if (el.closest('dialog,[role="dialog"],[id$="-modal"],script,style,[hidden]')) continue;
@@ -23067,18 +23078,21 @@ async function makeSiteReachable(btn) {
           const label = (el.dataset.xkSub || el.getAttribute('aria-label') || copy.textContent || '').replace(/\s+/g, ' ').trim();
           if (!label) continue;
           const title = el.matches('button,label') ? el.title : '';
-          const low = normalize(label + (title ? ' ' + title : ''));
-          if (seen.has(low)) continue;
-          seen.add(low);
-          index.push({label, low, page, el, sec: section, path: normalize(section), help,
-                      heading: el.matches(headings + ',label,button')});
+          const low = normalize(label);
+          const extra = normalize([title, el.dataset.searchKeywords || ''].join(' '));
+          const key = low + '|' + extra;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          index.push({label, low, extra, page, el, sec: section, path: normalize(section), help,
+                      control: !help && el.matches('label,button,a.btn'),
+                      heading: el.matches(headings)});
         }
       }
       return index;
     }
 
     function gotoAnchor(rec){
-      showPage(rec.page);
+      if (rec.page !== undefined) showPage(rec.page);
       let p = rec.el;  // развернуть все родительские <details>, чтобы цель стала видимой
       while (p && p !== main) { if (p.tagName === 'DETAILS') p.open = true; p = p.parentElement; }
       if (rec.el.tagName === 'SUMMARY' && rec.el.parentElement) rec.el.parentElement.open = true;
@@ -23088,19 +23102,24 @@ async function makeSiteReachable(btn) {
 
     let searchIndex;
     function renderDeepResults(query) {
-      const q = normalize(query);
+      const q = searchQuery(query);
       results.replaceChildren();
       results.hidden = !q;
       if (!q) return;
       if (!searchIndex) searchIndex = buildSearchIndex();
       const words = q.split(' ');
-      const hits = searchIndex.filter(hit => words.every(w => hit.low.includes(w) || hit.path.includes(w))
-                                          && words.some(w => hit.low.includes(w)));
+      const matches = (hit, word) => hit.low.includes(word) || hit.extra.includes(word);
+      const hits = searchIndex.filter(hit => words.every(w => matches(hit, w) || hit.path.includes(w))
+                                          && words.some(w => matches(hit, w)));
       function rank(hit) {
         if (hit.low === q) return 0;
-        if (hit.heading && hit.low.includes(q)) return 1;
-        if (hit.low.includes(q)) return 2;
-        return hit.heading ? 3 : 4;
+        if (hit.control && (hit.low.includes(q) || hit.extra.includes(q))) return 1;
+        if (hit.heading && (hit.low.includes(q) || hit.extra.includes(q))) return 2;
+        if (hit.low.includes(q) || hit.extra.includes(q)) return 3;
+        const wholeMatch = words.every(w => matches(hit, w));
+        if (wholeMatch && hit.control) return 4;
+        if (wholeMatch && hit.heading) return 5;
+        return wholeMatch ? 6 : 7;
       }
       hits.sort((a, b) => rank(a) - rank(b));
       const status = document.createElement('div');
@@ -23151,11 +23170,12 @@ async function makeSiteReachable(btn) {
     }
 
     function filterNav(q){
-      q = normalize(q);
+      q = searchQuery(q);
       const searching = q.length > 0;
+      const words = q.split(' ');
       aside.querySelectorAll('.xk-nav-item, .xk-sub-item, .xk-subsub-item').forEach(b => {
         const hay = normalize((b.title || '') + ' ' + (b.textContent || ''));
-        b.style.display = (!searching || q.split(' ').every(word => hay.includes(word))) ? '' : 'none';
+        b.style.display = (!searching || words.every(word => hay.includes(word))) ? '' : 'none';
       });
       aside.querySelectorAll('.xk-cat, .xk-subgroup').forEach(l => { l.style.display = searching ? 'none' : ''; });
       aside.querySelectorAll('.xk-subgroup-box, .xk-subwrap, .xk-subwrap2').forEach(c => {
