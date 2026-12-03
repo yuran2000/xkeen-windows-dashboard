@@ -208,9 +208,10 @@ check("применение с «Перезаписать»: существую�
 
 # --- справка ---
 src = D.XKEEN_TEMPLATE
-check("справка: шаг 8 — панель создаёт политику сама", "Шаг 8. Политика «XKeen» в Keenetic — панель создаёт её на шаге 7" in src)
-check("справка: шаг 7 перечисляет политику и tcpdump",
-      "Политика <code>XKeen</code> в Keenetic, если её нет" in src and "<code>tcpdump</code> из Entware" in src)
+help_install = src.split('id="help-install-xkeen">', 1)[1].split('</details>', 1)[0]
+check("справка: создание политики и выбор устройств до применения",
+      'политика <code>XKeen</code> отсутствует' in help_install and 'привязать устройства' in help_install)
+check("справка: tcpdump необязателен", '<code>tcpdump</code> из Entware необязательна' in help_install)
 
 print("test_bootstrap_policy_offline: " + ("OK" if not fails else f"FAIL ({fails})"))
 sys.exit(1 if fails else 0)

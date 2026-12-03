@@ -223,7 +223,7 @@ import dashboard_update
 
 # ============== ВЕРСИЯ ПАНЕЛИ ==============
 # Version of the loaded source. The updater also uses it to validate the release tag.
-_VERSION_FALLBACK = "1.4.10"
+_VERSION_FALLBACK = "1.4.11"
 _DASHBOARD_SOURCE_SHA256 = ""
 _DASHBOARD_BUILD = ""
 if not getattr(sys, "frozen", False):
@@ -4973,7 +4973,7 @@ def xkeen_page():
             return f"Reality {pbk[:8]}…"
         return "Без имени"
 
-    sub_meta_all = keenetic_read_sub_meta()
+    sub_meta_all = keenetic_read_sub_meta() if _router_reachable else {}
     today_iso = datetime.now().strftime("%Y-%m-%d")
     def _days_until(date_str):
         try:
@@ -5244,7 +5244,7 @@ def xkeen_page():
     # v1.7.0: примечания к доменам из sidecar JSON. Если роутер недоступен или файла нет —
     # возвращается пустая структура (4 пустых namespace), UI работает как раньше.
     try:
-        domain_notes = keenetic_read_domain_notes()
+        domain_notes = keenetic_read_domain_notes() if _router_reachable else json.loads(EMPTY_DOMAIN_NOTES)
     except Exception:
         domain_notes = {"ai": {}, "yt": {}, "direct": {}, "block": {}, "foreign": {}, "ipv6": {}}
     # Дрейф структуры (версии watchdog/template на роутере vs встроенные) — для баннера «применить структуру».
@@ -8096,7 +8096,7 @@ def _client_service_update_config(raw, records):
 
 def _client_service_update(payload):
     if payload.get("action") not in ("save", "remove") or payload.get("service") != "telegram":
-        raise ValueError("Выбери правило Telegram.")
+        raise ValueError("Выбрать правило Telegram.")
     if not _apply_paths_supported():
         raise ValueError("У этой установки нестандартные пути конфигурации XKeen.")
     fp = keenetic_apply_fingerprint()
@@ -8109,14 +8109,14 @@ def _client_service_update(payload):
     address = _client_service_address(payload.get("address") if deleting or payload.get("device") == "manual"
                                       else payload.get("device"))
     if not address:
-        raise ValueError("Введи один IPv4-адрес устройства.")
+        raise ValueError("Указать один IPv4-адрес устройства.")
     if payload.get("automatic") is True and any(r["address"] == address for r in records):
         return {"ok": True, "restart": "0", "rules": _client_service_rows(records, exits)}
     new = [r for r in records if r["address"] != address]
     if not deleting:
         tag = payload.get("exit")
         if not isinstance(tag, str) or tag not in exits:
-            raise ValueError("Выбери доступный выход gRPC.")
+            raise ValueError("Выбрать доступный выход gRPC.")
         name = payload.get("computer")
         if not isinstance(name, str) or not name.strip():
             name = next((r["computer"] for r in records if r["address"] == address), address)
@@ -8192,7 +8192,7 @@ def _client_service_auto_probe(tag):
 def api_xkeen_client_service_auto():
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get("exit"), str):
-        return jsonify(ok=False, error="Выбери выход для автодобавления."), 400
+        return jsonify(ok=False, error="Выбрать выход для автодобавления."), 400
     tag = data["exit"]
     try:
         if tag and (tag not in _client_service_choices() or not _client_service_auto_probe(tag)):
@@ -9488,7 +9488,7 @@ def _bootstrap_collect_state():
     state["pre_checks"].append({
         "ok": xkeen_installed,
         "msg": "XKeen установлен на роутере (есть /opt/sbin/xkeen и /opt/etc/xray/)" if xkeen_installed
-               else "❌ XKeen НЕ установлен. Сначала: opkg install xkeen && xkeen -i (см. раздел «🛠️ Установка XKeen с нуля» в Помощи).",
+               else "❌ XKeen НЕ установлен. Открыть в помощи «Установка XKeen с нуля на новый роутер», подготовить Entware и установить XKeen с ядром Xray.",
     })
     if not xkeen_installed:
         state["ok"] = False
@@ -9510,7 +9510,7 @@ def _bootstrap_collect_state():
     if outbounds_size > 500:
         state["pre_checks"].append({
             "ok": True,
-            "msg": f"⚠ В 04_outbounds.json уже {outbounds_size} байт — похоже роутер НЕ чистый. Bootstrap не тронет outbound'ы и текущий routing — добавит только watchdog/cron/log-dir.",
+            "msg": f"⚠ В 04_outbounds.json уже {outbounds_size} байт — похоже роутер НЕ чистый. Проверить выбранные пункты плана перед применением. Для работающего роутера сначала сохранить снимок.",
         })
 
     # Pre-check: есть ли встроенный freedom-outbound (для виртуальной опции «🌐 Напрямую без VPN»)
@@ -9530,7 +9530,7 @@ def _bootstrap_collect_state():
     else:
         state["pre_checks"].append({
             "ok": True,
-            "msg": "ℹ Freedom-outbound (direct) НЕ найден в 04_outbounds.json. Виртуальная опция «🌐 Напрямую без VPN» не появится. Это нестандартно — обычно XKeen-инсталлятор создаёт direct автоматически. Если нужно — добавить outbound с tag=\"direct\" и protocol=\"freedom\" вручную.",
+            "msg": "ℹ Freedom-outbound (direct) НЕ найден в 04_outbounds.json. Виртуальная опция «🌐 Напрямую без VPN» не появится. При пустом списке базовые выходы добавит пункт плана «Базовые outbounds».",
         })
 
     # ---- Items ----
@@ -13087,7 +13087,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     <a href="javascript:restartDashboard()" class="tb-link" title="Перезапустить панель прямо отсюда — запрос на /api/xkeen/restart-dashboard, ~8 сек и обновление страницы. Если не сработает — откроется help с альтернативами.">🔄 рестарт</a>
     <span id="xray-status-badge" class="health-badge xs-pending" title="Состояние xray на роутере — обновляется каждые 60 сек. Клик → секция 📊 Статус XKeen.">⏳ xray ...</span>
     <span id="dashboard-health-badge" class="health-badge health-pending" title="Проверка процесса панели — каждые 15 сек">⏳ проверка...</span>
-    {% if is_first_run %}<a href="#section-router-config" class="health-badge" style="background:#fde8c8; color:#7a5500; border:1px solid #e0c878; text-decoration:none; cursor:pointer; animation: blink 1.8s infinite;" title="Роутер не подключён — настроить SSH в разделе внизу страницы">⚠ роутер не подключён</a>{% endif %}
+    {% if is_first_run %}<a href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;" class="health-badge" style="background:#fde8c8; color:#7a5500; border:1px solid #e0c878; text-decoration:none; cursor:pointer; animation: blink 1.8s infinite;" title="Открыть настройки подключения к роутеру">{% if geoip_router_reachable %}Нет выходов{% else %}Проверить подключение{% endif %}</a>{% endif %}
     <span id="panel-installed-version" class="health-badge" style="background:#f0e6ff; color:#5a3a99; border:1px solid #c9b3e0;" title="Установленная версия панели">v{{ dashboard_version }}</span>
     <a href="/logout" class="tb-link" title="Выход из аккаунта {{ username }}">⎋ выход</a>
   </span>
@@ -13112,19 +13112,9 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 <div style="margin: 20px 0; padding: 20px 24px; background: linear-gradient(135deg, #fff8e7 0%, #fef3d5 100%); border: 2px solid #e80; border-radius: 10px; box-shadow: 0 2px 8px rgba(232, 136, 0, 0.15);">
   <h3 style="margin: 0 0 10px; color: #7a5500; font-size: 1.3em;">👋 Добро пожаловать! Настроить подключение к роутеру</h3>
   <p style="margin: 0 0 12px; line-height: 1.55; color: #5a4500;">
-    Эта панель управляет <strong>XKeen</strong> (xray на роутере Keenetic) через SSH. Сейчас связи с роутером нет —
-    поэтому все секции ниже пустые с предупреждениями «нет данных для tag=». Это <strong>не ошибка</strong>, просто нужно настроить подключение.
+    {% if geoip_router_reachable %}Панель видит роутер. Список выходов пока пуст.{% else %}Для начала работы проверить подключение панели к SSH Entware.{% endif %}
   </p>
-  <ol style="margin: 8px 0 14px 22px; line-height: 1.7; color: #5a4500;">
-    <li>Кликнуть кнопку ниже — проскроллит к разделу <strong>«🔧 Подключение к роутеру»</strong> в самом низу страницы (там уже будет развёрнута форма).</li>
-    <li>Вписать <strong>IP роутера</strong> (обычно <code>192.168.1.1</code> для Keenetic), <strong>SSH-порт</strong> (стандарт XKeen — <code>222</code>), <strong>путь к SSH-ключу</strong> (если ключа ещё нет — там же раскрыть свёрнутый блок «❓ Как получить SSH-ключ» с пошаговой инструкцией).</li>
-    <li>Нажать <strong>«🔌 Проверить связь»</strong> → если зелёный ✅ → <strong>«💾 Сохранить»</strong>.</li>
-    <li>Перезагрузить страницу (F5) — этот баннер пропадёт, появятся каналы и outbound'ы.</li>
-    <li>Если на роутере уже XKeen установлен но <strong>пустой</strong> (например, только что после <code>xkeen -i</code>) — в том же разделе есть кнопка <strong>«🚀 Развернуть на чистом XKeen»</strong> которая дольёт watchdog + cron + routing-шаблон.</li>
-    <li>Если XKeen <strong>ещё не установлен</strong> на роутере — открыть раздел Помощи «🛠️ Установка XKeen с нуля» (между «Бэкап» и «Подключение к роутеру»).</li>
-  </ol>
-  <a href="#section-router-config" style="display: inline-block; background: #e80; color: #fff; padding: 10px 20px; border-radius: 6px; text-decoration: none; font-weight: 700; font-size: 1em;">👇 Перейти к настройке роутера</a>
-  <span style="margin-left: 14px; color: #999; font-size: 0.9em;">или просто прокрутить страницу в самый низ</span>
+  <p><a href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;">Подключение к роутеру</a> · <a href="#help-install-xkeen" onclick="openHelpAnchor('help-install-xkeen'); return false;">Установка XKeen с нуля на новый роутер</a></p>
 </div>
 {% endif %}
 
@@ -13994,7 +13984,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   <div class="domain-section ds-clients" data-xk-sub="Правила Telegram для устройств" data-xk-page-id="client-service" id="client-service-routes">
     <h3 class="domain-section-header">Правила Telegram для устройств</h3>
     <div class="domain-section-body">
-      <p class="subtitle">Если Telegram на одном устройстве регулярно зависает при загрузке видео или файлов, направь его через выход gRPC. Правило действует на TCP-соединения к адресам Telegram с выбранного IPv4.</p>
+      <p class="subtitle">Если Telegram на одном устройстве регулярно зависает при загрузке видео или файлов, можно направить его через выход gRPC. Правило действует на TCP-соединения к адресам Telegram с выбранного IPv4.</p>
       <form id="client-service-form" class="client-service-form">
         <label>Компьютер
           <select name="device" id="client-service-device" required></select>
@@ -14020,7 +14010,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
       <div class="client-service-list" id="client-service-suggestions"></div>
       <details>
         <summary>Автодобавление</summary>
-        <p class="subtitle">Панель может сама добавить устройство с закрепленным в Keenetic IPv4. Выбери gRPC-выход с включенной контрольной пробой. При применении Xray кратковременно переподключит соединения.</p>
+        <p class="subtitle">Панель может сама добавить устройство с закрепленным в Keenetic IPv4. Выбрать gRPC-выход с включенной контрольной пробой. При применении Xray кратковременно переподключит соединения.</p>
         <label>Выход для автодобавления
           <select id="client-service-auto"><option value="">Выключено</option></select>
         </label>
@@ -14727,7 +14717,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
       <strong>cron-запись</strong> (раз в минуту) + директория логов + пустые meta-файлы +
       <strong>kill-switch политики XKeen</strong> (хук netfilter.d + cron; нужна политика <code>XKeen</code> в Keenetic).
       <br>Перед тем как заливать — покажет план: что есть, что будет создано, что перезаписано.
-      Сами outbound'ы (<code>04_outbounds.json</code>) и текущий routing — <strong>не трогает</strong>.
+      При пустом списке панель добавит базовые выходы direct и block. После применения проверить журнал и выбрать основной канал.
     </p>
     <button type="button" id="btn-bootstrap-preview" class="btn-primary" style="background:#36a; color:#fff;">📋 Показать план развёртывания</button>
     <span id="bootstrap-status" class="mono" style="margin-left: 10px; color: #666;"></span>
@@ -14755,7 +14745,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   </div>
 
   <!-- ====== HELP: как получить SSH-ключ и записать на роутер ====== -->
-  <details style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 14px;">
+  <details id="ssh-key-guide" style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 14px;">
     <summary style="cursor: pointer; font-weight: 700; color: #36a; font-size: 1.05em;">
       ❓ Как получить SSH-ключ и записать его на роутер (пошагово)
     </summary>
@@ -15941,8 +15931,8 @@ Use this token to access the HTTP API:
 
       <h4>Где работает</h4>
       <ul>
-        <li>✅ <strong>Windows 10/11</strong> + Python 3.10+ (через venv, ставится автоматически install.bat)</li>
-        <li>✅ Любой роутер <strong>Keenetic</strong> с установленным XKeen (OPKG-пакет)</li>
+        <li>✅ <strong>Windows 10/11</strong> + Python 3.10+ для исходников или готовый portable для Windows x64</li>
+        <li>Совместимый <strong>Keenetic</strong> с Entware, XKeen, ядром Xray и доступом по SSH</li>
         <li>⚠️ На Linux/macOS теоретически запустится (это Flask), но не тестировалось — установочные <code>.bat</code> скрипты заточены под Windows</li>
       </ul>
 
@@ -15961,162 +15951,16 @@ Use this token to access the HTTP API:
   </details>
 
   <details class="help-section">
-    <summary>📜 Скрипты управления (.bat / .ps1) — кто что делает</summary>
+    <summary>📜 Запуск, автозапуск и обновление панели</summary>
     <div class="help-body">
-      <p>В корне <code>C:\xray-dashboard\</code> лежит около 10 batch-скриптов. Вот таблица что каждый делает и когда использовать:</p>
-
-      <h4 style="margin-top: 12px;">🚀 Установка и запуск</h4>
-      <table style="border-collapse: collapse; width: 100%; font-size: 0.9em;">
-        <thead><tr style="background:#f0f0f0;">
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left; width: 180px;">Скрипт</th>
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left;">Что делает</th>
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left; width: 230px;">Когда использовать</th>
-        </tr></thead>
-        <tbody>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>install.bat</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Создаёт <code>.venv</code>, ставит зависимости через pip, копирует <code>config_local.example.py</code> → <code>config_local.py</code>, генерит свежие <code>SECRET_KEY</code> + <code>SUBSCRIPTION_TOKEN</code>, спрашивает свободный порт (5000-5019), открывает <code>config_local.py</code> в Notepad для ввода PASSWORD</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">При <strong>первой установке</strong> после <code>git clone</code>. Запускается двойным кликом, ничего не ломает если уже есть config_local.py</td>
-          </tr>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>start.bat</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Запускает <code>python dashboard.py</code> в видимом окне cmd. Все логи Flask выводятся в это окно. <strong>Окно должно быть открыто</strong> — закроется = панель закроется.</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Для <strong>отладки</strong>: видно, какие запросы приходят, какие ошибки Python. Не для постоянной работы.</td>
-          </tr>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>start-bg.bat</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Запускает <code>pythonw dashboard.py</code> (windowless) в фоне. Окно cmd закрывается, процесс продолжает работать.</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Для <strong>повседневной работы</strong> без сервиса. Один запуск — и панель работает. Перезапуск Windows = панель не стартанёт автоматически.</td>
-          </tr>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>stop.bat</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Находит pythonw-процесс на порту 5000 (или твоём из <code>DASHBOARD_PORT</code>) и убивает его.</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Если запускал через <code>start-bg.bat</code>. <strong>Не работает</strong> для сервисного режима (Task Scheduler) — там нужен <code>schtasks /End</code> или <code>Restart-Clean.bat</code>.</td>
-          </tr>
-        </tbody>
-      </table>
-
-      <div style="background:#eef4fb; border:2px solid #4a7bbf; border-radius:6px; padding:14px 16px; margin: 18px 0;">
-        <div style="font-weight:700; font-size:1.05em; color:#2a5a8f; margin-bottom:8px;">🔄 Как обновлять (панель + роутер) — пошагово</div>
-        <p style="margin:4px 0 10px; font-size:0.9em; color:#555;">Обновление состоит из <strong>двух слоёв</strong>, они обновляются по-разному: код самой панели и «структура» на роутере (watchdog + правила routing + socks-local).</p>
-
-        <div style="margin:10px 0;">
-          <strong>1️⃣ Панель (код)</strong>
-          <ul style="margin:4px 0 0 18px; font-size:0.9em; line-height:1.5;">
-            <li><strong>Из GitHub:</strong> двойной клик <code>update.bat</code> → сам делает <code>git pull</code> + рестарт. Когда вышел новый релиз.</li>
-            <li><strong>Локальные правки</strong> (правил <code>dashboard.py</code> руками, без GitHub): <code>Restart-Clean.bat</code> — рестарт без <code>git pull</code>.</li>
-          </ul>
-        </div>
-
-        <div style="margin:10px 0;">
-          <strong>2️⃣ Структура на роутере (watchdog / routing / socks-local)</strong>
-          <ul style="margin:4px 0 0 18px; font-size:0.9em; line-height:1.5;">
-            <li>Заливается <strong>автоматически</strong>: открыть панель → нажать <strong>«💾 Сохранить»</strong> на любой настройке каналов <em>или</em> <strong>«🔧 Починить»</strong>. Панель сверит версию watchdog на роутере со встроенной и, если на роутере старее, зальёт свежую <em>перед</em> применением (с бэкапом и проверкой <code>xray -test</code>) + перегенерит routing.</li>
-            <li>Роутер <strong>с нуля</strong>: <strong>«🚀 Развернуть на чистом XKeen»</strong> — ставит всё разом, включая socks-local для TG-алертов.</li>
-          </ul>
-        </div>
-
-        <div style="margin:10px 0;">
-          <strong>3️⃣ ОБЯЗАТЕЛЬНО после обновления — открыть «🔬 Диагностика XKeen»</strong>
-          <ul style="margin:4px 0 0 18px; font-size:0.9em; line-height:1.5;">
-            <li>См. строку <strong>«Версия watchdog на роутере»</strong>. Если она <strong>отстаёт</strong> от встроенной в панель (⚠) — значит в обновлении менялась и структура роутера, но она ещё НЕ применилась. Нажать <strong>«💾 Сохранить»</strong> или <strong>«🔧 Починить»</strong> → авто-синк догонит watchdog и перегенерит routing. Открыть Диагностику ещё раз — должно стать ✅.</li>
-            <li>Версия панели — бейдж <code>vX.Y.Z</code> в шапке (клик → релиз на GitHub).</li>
-          </ul>
-          <p style="margin:6px 0 0; font-size:0.86em; color:#777;">💡 Обновление кода (шаг 1) само по себе роутер НЕ трогает — структуру на роутере догоняет только «Сохранить»/«Починить» (шаг 2). Диагностика показывает, надо ли это сделать.</p>
-        </div>
-
-        <div style="background:#fff8e6; border-left:3px solid #e6a817; padding:8px 12px; margin-top:10px; font-size:0.88em;">
-          ⚠️ <strong>Порядок при нескольких роутерах</strong> (например дом и работа): чтобы обновить роутер на другой машине, код панели туда сначала приходит с GitHub (<code>update.bat</code> = <code>git pull</code>). То есть свежий код сперва <strong>публикуется</strong>, потом подтягивается на каждой машине. Сначала обновить и проверить на одной, затем — на остальных.
-        </div>
-      </div>
-
-      <h4 style="margin-top: 16px;">🔧 Обновление и обслуживание</h4>
-      <table style="border-collapse: collapse; width: 100%; font-size: 0.9em;">
-        <thead><tr style="background:#f0f0f0;">
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left; width: 180px;">Скрипт</th>
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left;">Что делает</th>
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left; width: 230px;">Когда использовать</th>
-        </tr></thead>
-        <tbody>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>update.bat</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Wrapper для <code>update.ps1</code>. Останавливает панель → <code>git pull</code> (с auto-stash при локальных правках) → обновляет зависимости только если <code>requirements.txt</code> изменился → запускает обратно через <code>start-bg.bat</code> или <code>schtasks</code> в зависимости от того как было запущено.</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><strong>Регулярно</strong> (раз в неделю или при объявлении новых релизов на GitHub). Универсальный — работает и для start-bg, и для сервисного режима.</td>
-          </tr>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>Restart-Clean.bat</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Чистый рестарт через <code>schtasks /End</code> + <code>schtasks /Run</code> для XrayDashboard task. Не делает <code>git pull</code> — просто пересоздаёт процесс. Auto-elevate через UAC.</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Если панель работает как сервис (после <code>install_service.bat</code>) и нужно <strong>применить локальные правки</strong> dashboard.py без обновления с GitHub. Также — если порт «залип» с двумя listener'ами.</td>
-          </tr>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>update.ps1</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">PowerShell-логика обновления. Не запускается напрямую — только через <code>update.bat</code>.</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Не трогать — служебный файл. Раньше всё было в <code>update.bat</code>, но из-за бага «cmd читает .bat пока он выполняется, git pull меняет файл → парсер сбивается» — логику вынесли в .ps1.</td>
-          </tr>
-        </tbody>
-      </table>
-
-      <h4 style="margin-top: 16px;">⚙ Сервисный режим (опционально)</h4>
-      <table style="border-collapse: collapse; width: 100%; font-size: 0.9em;">
-        <thead><tr style="background:#f0f0f0;">
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left; width: 180px;">Скрипт</th>
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left;">Что делает</th>
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left; width: 230px;">Когда использовать</th>
-        </tr></thead>
-        <tbody>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>install_service.bat</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Тонкий wrapper, запускает <code>install_service.ps1</code> с правами админа (UAC promot).</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Один раз — чтобы зарегистрировать панель как Task Scheduler сервис.</td>
-          </tr>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>install_service.ps1</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Создаёт Task Scheduler task <code>XrayDashboard</code> под <strong>SYSTEM</strong> с <code>/SC ONSTART /RL HIGHEST</code>. После reboot панель стартует автоматически без логина юзера. Авто-чинит MS Store Python (если venv там), копирует SSH-ключ из <code>~/.ssh/</code> в проектную папку с правильным ACL для SYSTEM.</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Когда нужно, чтобы панель работала <strong>24/7</strong> без необходимости логиниться в Windows. Сценарий «PC включён всегда» (домашний сервер).</td>
-          </tr>
-        </tbody>
-      </table>
-
-      <h4 style="margin-top: 16px;">🚨 Toast-алерты (опционально, требует панель работающей)</h4>
-      <table style="border-collapse: collapse; width: 100%; font-size: 0.9em;">
-        <thead><tr style="background:#f0f0f0;">
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left; width: 180px;">Скрипт</th>
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left;">Что делает</th>
-          <th style="border:1px solid #ccc; padding: 6px 10px; text-align: left; width: 230px;">Когда использовать</th>
-        </tr></thead>
-        <tbody>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>install_toast_alerts.bat</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Регистрирует <code>xkeen_toast_daemon.py</code> как Task Scheduler task <code>XrayToastAlerts</code> под <strong>текущим юзером</strong> (<code>/RU %USERNAME% /IT</code> = interactive — toast виден только в interactive-сессии). Auto-elevate через UAC.</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Один раз — чтобы получать Windows toast «🔴 Xray упал!» в правом нижнем углу когда панель закрыта в браузере. Подробности — в разделе «🚨 Алерты при падении xray».</td>
-          </tr>
-          <tr>
-            <td style="border:1px solid #ccc; padding: 6px 10px;"><code>uninstall_toast_alerts.bat</code></td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Удаляет task <code>XrayToastAlerts</code>. Auto-elevate через UAC.</td>
-            <td style="border:1px solid #ccc; padding: 6px 10px;">Если решил отключить toast-уведомления.</td>
-          </tr>
-        </tbody>
-      </table>
-
-      <div style="background:#eefbe5; border-left: 4px solid #2a7; padding: 10px 14px; margin: 14px 0; font-size: 0.92em;">
-        💡 <strong>Сводно: какой когда использовать</strong>
-        <ul style="margin: 6px 0 0 18px; padding: 0;">
-          <li><strong>Первая установка</strong>: <code>install.bat</code> → <code>start-bg.bat</code></li>
-          <li><strong>Перезагрузил Windows</strong>, панель не стартанула? → <code>start-bg.bat</code> (или ставить <code>install_service.bat</code> чтобы автоматически)</li>
-          <li><strong>Обновить с GitHub</strong>: <code>update.bat</code></li>
-          <li><strong>Применить локальные правки</strong> (без git pull): <code>Restart-Clean.bat</code> (если сервисный режим) или <code>stop.bat</code> + <code>start-bg.bat</code> (если просто фоновой)</li>
-          <li><strong>Сервис 24/7</strong>: <code>install_service.bat</code> — один раз от админа</li>
-          <li><strong>Toast-алерты</strong>: <code>install_toast_alerts.bat</code> — один раз двойным кликом</li>
-        </ul>
-      </div>
-
-      <p class="subtitle" style="font-size: 0.85em; margin-top: 12px;">
-        ℹ Все скрипты <strong>идемпотентны</strong> — можно запускать повторно без вреда. <code>install.bat</code> не перетрёт config_local.py если он уже есть. <code>install_service.bat</code> пересоздаст task с нуля. <code>install_toast_alerts.bat</code> сначала удалит старый task потом создаст новый. И т.п.
-      </p>
-
-      <p class="subtitle" style="font-size: 0.85em; margin-top: 8px;">
-        ℹ <strong>Все .bat в репо — pure ASCII</strong> (английские строки в echo). Это нужно потому что cmd.exe в Windows читает .bat в OEM-кодировке (cp866 на русской Windows), и UTF-8 без BOM ломает парсер на русских строках («ОШИБКА: 'rocess' is not recognized...»). При правке .bat — оставлять ASCII.
-      </p>
+      <p>Для установки из ZIP или Git сначала пройти раздел <a href="#help-install-panel" onclick="openHelpAnchor('help-install-panel'); return false;">Установка панели на Windows</a>.</p>
+      <ul>
+        <li><code>install.bat</code> создает окружение Python, устанавливает зависимости и предлагает выбрать порт и задать пароль.</li>
+        <li><code>start.bat</code> запускает панель в окне. Адрес указан в строке URL. Для работы в фоне доступны <code>start-bg.bat</code> и <code>stop.bat</code>.</li>
+        <li><code>install_service.bat</code> регистрирует задачу Планировщика Windows с правами администратора. Закрытый SSH-ключ должен быть доступен учетной записи этой задачи.</li>
+        <li><code>install_toast_alerts.bat</code> включает уведомления Windows для пользователя. Для их отключения служит <code>uninstall_toast_alerts.bat</code>.</li>
+      </ul>
+      <p>Для Git, ZIP и portable нажать <b>Проверить обновление</b> в шапке. Версия и изменения доступны перед подтверждением. Для перехода со старого выпуска и восстановления запуска см. <a href="#help-update-panel" onclick="openHelpAnchor('help-update-panel'); return false;">Обновление панели</a>.</p>
     </div>
   </details>
 
@@ -16250,6 +16094,10 @@ Use this token to access the HTTP API:
       </ul>
       <div class="tip">⚠️ Большая часть RU-сайтов <strong>уже идёт direct автоматически</strong> через regex <code>*.ru</code> / <code>*.su</code> / <code>*.рф</code> + <code>geosite</code> (yandex, vk, steam). В этот список добавлять ТОЛЬКО варианты <code>.com</code> / <code>.net</code> / <code>.tv</code> / <code>.cloud</code> которые НЕ ловятся базовым regex.</div>
 
+      <h4>Домены .ru через VPN</h4>
+      <p>Открыть <a href="#ru-vpn-exceptions" onclick="openHelpAnchor('ru-vpn-exceptions'); return false;">Домены .ru через VPN</a>. Пресет <b>Пикабу</b> заполняет список. Для нового списка включены поддомены, поэтому достаточно <code>pikabu.ru</code>. При отключенном флажке пресет добавляет отдельные адреса. Выбрать основной выход, при необходимости настроить резерв и нажать <b>Сохранить исключения</b>. Ход и результат видны рядом с кнопкой.</p>
+      <h4>Telegram на отдельных устройствах</h4>
+      <p>В разделе <a href="#client-service-routes" onclick="openHelpAnchor('client-service-routes'); return false;">Правила Telegram для устройств</a> выбрать устройство с IPv4 и выход gRPC, затем нажать <b>Сохранить правило</b>. Оно применяется к соединениям TCP с адресами Telegram с этого устройства. В подразделе <b>Автодобавление</b> можно выбрать выход для устройств с закрепленным IPv4 и сохранить настройку. Отключение также сохраняется в ручном снимке панели.</p>
       <h4>После сохранения</h4>
       <p>Watchdog подхватит новый список <strong>в течение 1 минуты</strong> (на следующем тике cron). Чтобы применить <strong>сразу</strong> — нажать кнопку <strong>🔄 AUTO</strong> в подразделе «⚡ Принудительно переключить watchdog».</p>
     </div>
@@ -16699,7 +16547,7 @@ another-server.io   # ✏️</pre>
       <h4>Принцип работы</h4>
       <p><code>cron</code> на роутере каждую минуту запускает <code>/opt/etc/xray/watchdog.sh</code>:</p>
       <ol>
-        <li>Пингует PRIMARY (через <code>curl https://{{ cfg.EXTERNAL_DOMAIN or '&lt;your-vpn-domain&gt;' }}:8444/</code>) — fail/up</li>
+        <li>Проверяет основной выход по настроенному адресу PRIMARY_PROBE_URL или TCP-соединением с сервером выхода. При неисправности локального curl сторож сохраняет текущий канал и возобновляет проверки после восстановления curl.</li>
         <li>Считает счётчик подряд: если 2 fail подряд → переключается на FAILOVER (выбирает первый живой из цепочки)</li>
         <li>Если в режиме FAILOVER пингует PRIMARY 3 раза подряд успешно → возвращается на PRIMARY</li>
         <li>Генерирует новый <code>05_routing.json</code> из template — подменяет placeholder'ы (<code>__DEFAULT_TAG__</code>, <code>__AI_RULE_BLOCK__</code>, <code>__YT_RULE_BLOCK__</code>, <code>__FOREIGN_RULE_BLOCK__</code>, <code>__IPV6_RULE_BLOCK__</code>, <code>__DIRECT_RULE_BLOCK__</code>), вставляет служебные socks-инбаунды (включая <code>socks-ai-check:10818</code> для AI exit-IP probe v24)</li>
@@ -16811,690 +16659,45 @@ another-server.io   # ✏️</pre>
   </details>
 
   <details class="help-section">
-    <summary>📦 Передать панель другу — что включить, что вычеркнуть</summary>
+    <summary>📦 Как передать панель другому пользователю</summary>
     <div class="help-body">
-      <p>Чтобы передать копию этой панели другому человеку, нужно <strong>отделить персональные секреты</strong>
-      от общих компонентов. Иначе получатель увидит пароль от панели, токен подписки, домашний внешний
-      IP и vless-ссылки с UUID/pbk/sid (реальные VPN-профили).</p>
-
-      <h4>✅ Что положить в архив для друга</h4>
-      <table style="width:100%; border-collapse:collapse; font-size:0.92em; margin: 8px 0;">
-        <thead><tr style="background:#f0f0f0;">
-          <th style="text-align:left; padding:6px 10px; border-bottom:2px solid #ccc;">Файл/папка</th>
-          <th style="text-align:left; padding:6px 10px; border-bottom:2px solid #ccc;">Назначение</th>
-        </tr></thead>
-        <tbody>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>dashboard.py</code></td><td style="padding:6px 10px;">основной код панели</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>requirements.txt</code></td><td style="padding:6px 10px;">список Python-зависимостей (Flask, qrcode, psutil)</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>icons8-favicon-64.png</code></td><td style="padding:6px 10px;">иконка вкладки</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>install.bat</code> / <code>install_service.bat</code> / <code>start.bat</code></td><td style="padding:6px 10px;">скрипты установки (создание venv, регистрация в Task Scheduler)</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>README.md</code> и любые другие <code>*.md</code> с документацией</td><td style="padding:6px 10px;">если есть</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>bootstrap/</code></td><td style="padding:6px 10px;">шаблоны watchdog.sh и 05_routing.template.json для «🚀 Развернуть на чистом XKeen»</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>sub_expiry_notifier.py</code> / <code>xkeen_snapshot_daily.py</code></td><td style="padding:6px 10px;">опциональные скрипты (бэкапы, нотификации)</td></tr>
-          <tr style="background:#e8f5e8; border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><strong><code>config_local.example.py</code></strong></td><td style="padding:6px 10px;"><strong>образец конфига БЕЗ секретов</strong>. Друг скопирует в <code>config_local.py</code> и заполнит своими значениями.</td></tr>
-        </tbody>
-      </table>
-
-      <h4>❌ Что НЕ класть в архив</h4>
-      <table style="width:100%; border-collapse:collapse; font-size:0.92em; margin: 8px 0;">
-        <thead><tr style="background:#fde8e8;">
-          <th style="text-align:left; padding:6px 10px; border-bottom:2px solid #c66;">Файл</th>
-          <th style="text-align:left; padding:6px 10px; border-bottom:2px solid #c66;">Что в нём</th>
-        </tr></thead>
-        <tbody>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>config_local.py</code></td><td style="padding:6px 10px;"><strong>пароль панели, SECRET_KEY, SUBSCRIPTION_TOKEN, домашний внешний IP, vless URL с UUID/pbk/sid</strong></td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>runtime_settings.json</code></td><td style="padding:6px 10px;">IP роутера, путь к SSH-ключу</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>backups/</code></td><td style="padding:6px 10px;">снимки XKeen-конфигов со всеми outbound'ами/паролями</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>.venv/</code></td><td style="padding:6px 10px;">локальный Python-environment (большой и под другую ОС не подойдёт — друг создаст свой через <code>install.bat</code>)</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>__pycache__/</code></td><td style="padding:6px 10px;">кэш Python (не нужен — пересоберётся)</td></tr>
-          <tr style="border-bottom:1px solid #eee;"><td style="padding:6px 10px;"><code>*.bak-*</code>, <code>*.log</code></td><td style="padding:6px 10px;">бэкапы и логи могут содержать персональные данные</td></tr>
-        </tbody>
-      </table>
-
-      <h4>📋 Команда для PowerShell — собрать архив автоматически</h4>
-      <p>Запустить в PowerShell в папке панели (C:\xray-dashboard\ или C:\xray-dashboard-dev\):</p>
-      <pre style="background:#1e1e1e; color:#ddd; padding:12px; border-radius:4px; font-size:0.83em; overflow-x:auto;">$src = "C:\xray-dashboard"
-$dst = "$env:USERPROFILE\Desktop\xray-dashboard-for-friend.zip"
-$exclude = @(
-    "config_local.py",                # ⚠ пароль, токен, IP, vless URL
-    "runtime_settings.json",          # ⚠ IP роутера, путь к ключу
-    ".venv",                          # большая папка под конкретную ОС
-    "__pycache__",                    # кэш
-    "backups",                        # снимки XKeen-конфигов
-    "*.bak-*",                        # бэкапы перед правками
-    "*.log"                           # логи
-)
-# Соберём пути с исключениями
-Get-ChildItem -Path $src -Recurse |
-  Where-Object { $skip=$false; foreach($e in $exclude){ if($_.FullName -like "*\$e*"){$skip=$true; break} }; -not $skip } |
-  Compress-Archive -DestinationPath $dst -Force
-Write-Output "Готово: $dst"</pre>
-
-      <h4>📩 Что сказать другу при передаче архива</h4>
-      <ol>
-        <li>Распаковать архив в любую папку (например <code>C:\xray-dashboard</code>).</li>
-        <li>Установить Python 3.10+ (если нет): <a href="https://www.python.org/downloads/" target="_blank">python.org/downloads</a></li>
-        <li>Запустить <code>install.bat</code> — он создаст <code>.venv</code> и поставит зависимости.</li>
-        <li>Скопировать <code>config_local.example.py</code> → <code>config_local.py</code>, открыть в любом редакторе и заполнить значения по комментариям внутри (минимум: <code>PASSWORD</code>, <code>SECRET_KEY</code>, <code>SUBSCRIPTION_TOKEN</code>, <code>EXTERNAL_IP</code>, <code>KEENETIC_SSH_KEY</code>).</li>
-        <li>Запустить <code>start.bat</code> — панель поднимется на <code>http://localhost:5000</code> .</li>
-        <li>Открыть в браузере → войти → раздел <strong>«🔧 Подключение к роутеру»</strong> → вписать IP/SSH-ключ → <strong>«🔌 Проверить связь»</strong> → <strong>«💾 Сохранить»</strong>.</li>
-        <li>Если на роутере уже стоит XKeen но пустой — нажать <strong>«🚀 Развернуть на чистом XKeen»</strong> в той же секции.</li>
-        <li>Если в Telegram нужны алерты — раздел <strong>«🤖 Telegram-бот для алертов»</strong>, завести своего бота через @BotFather (см. справку там).</li>
-      </ol>
-
-      <div style="margin-top: 12px; padding: 10px 14px; background: #fff8e7; border-left: 4px solid #e80; border-radius: 4px;">
-        <strong style="color:#7a5500;">💡 Совет:</strong> токен Telegram-бота и chat_id хранятся <strong>на роутере</strong>
-        (<code>/opt/etc/xray/watchdog.config</code>), не в файлах панели. При передаче архива другу
-        они не утекут — у друга будет свой бот и свой роутер с пустыми TG-полями.
-      </div>
-
-      <h4 style="margin-top: 24px; padding-top: 14px; border-top: 1px dashed #ccc;">🤖 Сделать панель «всегда доступной» — автозапуск через Планировщик Windows</h4>
-      <p>Если запускать <code>start.bat</code> вручную каждый раз — панель умрёт после reboot'а компьютера
-      или logoff'а пользователя. Чтобы она поднималась автоматически и работала <strong>всегда</strong>
-      (даже без залогиненного юзера) — её надо зарегистрировать как задачу Планировщика под
-      аккаунтом <strong>SYSTEM</strong>. В архиве уже есть готовый скрипт <code>install_service.bat</code>,
-      который это сделает.</p>
-
-      <details open style="margin: 12px 0; padding: 10px 14px; background: #e8f5e8; border-left: 4px solid #2a7; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f4d2c;">▶ Способ 1 (рекомендуемый) — готовый install_service.bat</summary>
-        <div style="margin-top: 10px;">
-          <p><strong>Кликнуть правой кнопкой</strong> по файлу <code>install_service.bat</code> в проводнике →
-          <strong>«Запустить от имени администратора»</strong>. Скрипт сам:</p>
-          <ol>
-            <li>Проверит, что есть права администратора</li>
-            <li>Проверит что <code>.venv</code> создан (то есть <code>install.bat</code> ранее запускался)</li>
-            <li>Зарегистрирует задачу <code>XrayDashboard</code> в Планировщике Windows со следующими настройками:
-              <ul style="margin-top:6px;">
-                <li><strong>Запуск от:</strong> <code>NT AUTHORITY\SYSTEM</code> (наивысшие права, не привязан к user-сессии)</li>
-                <li><strong>Триггер:</strong> <code>AtStartup</code> (стартует при загрузке Windows, до логина)</li>
-                <li><strong>Действие:</strong> <code>C:\xray-dashboard\.venv\Scripts\pythonw.exe dashboard.py</code>
-                  (с рабочей директорией <code>C:\xray-dashboard\</code>; <code>pythonw</code> = python без консольного окна)</li>
-                <li><strong>Авто-рестарт:</strong> при падении — до 10 раз с интервалом 1 минута</li>
-                <li><strong>Прочее:</strong> работает на батарее, не останавливается при переходе на батарею, скрыт от UI, без ограничения времени выполнения</li>
-              </ul>
-            </li>
-            <li>Запустит задачу сразу же (без ожидания reboot'а)</li>
-            <li>Покажет статус: запущен ли pythonw, слушает ли :5000</li>
-          </ol>
-          <p>После — панель будет жить как Windows-сервис. PC можно перезагружать сколько угодно — она поднимется заранее.</p>
-        </div>
-      </details>
-
-      <details style="margin: 12px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #888; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #444;">▶ Способ 2 — вручную через GUI Планировщика (без скриптов)</summary>
-        <div style="margin-top: 10px;">
-          <p><kbd>Win</kbd>+<kbd>R</kbd> → <code>taskschd.msc</code> → <strong>«Создать задачу…»</strong> (НЕ «простую задачу» — нужны расширенные параметры). Заполнить так:</p>
-
-          <p><strong>Вкладка «Общие»</strong></p>
-          <ul>
-            <li>Имя: <code>XrayDashboard</code></li>
-            <li>«Изменить…» под <em>«При выполнении задачи использовать следующую учётную запись»</em> → вписать <code>SYSTEM</code> → ОК</li>
-            <li>☑ <strong>Выполнить с наивысшими правами</strong></li>
-            <li>☑ <strong>Скрытая задача</strong></li>
-            <li>«Настроить для:» — <em>Windows 10</em> (или установленная версия)</li>
-          </ul>
-
-          <p><strong>Вкладка «Триггеры» → «Создать…»</strong></p>
-          <ul>
-            <li>«Начать задачу:» — <em>При запуске</em></li>
-            <li>☑ <strong>Включено</strong></li>
-          </ul>
-
-          <p><strong>Вкладка «Действия» → «Создать…»</strong></p>
-          <ul>
-            <li>Действие: <em>Запуск программы</em></li>
-            <li>Программа или сценарий: <code>C:\xray-dashboard\.venv\Scripts\pythonw.exe</code></li>
-            <li>Добавить аргументы: <code>dashboard.py</code></li>
-            <li>Рабочая папка: <code>C:\xray-dashboard\</code></li>
-          </ul>
-
-          <p><strong>Вкладка «Условия»</strong></p>
-          <ul>
-            <li>☐ <strong>Снять</strong> галку «Запускать только при питании от электросети» (иначе на ноутбуке не стартует от батареи)</li>
-            <li>☐ Снять «Останавливать при переходе на питание от батарей»</li>
-          </ul>
-
-          <p><strong>Вкладка «Параметры»</strong></p>
-          <ul>
-            <li>☑ <strong>При сбое перезапуск через:</strong> 1 минута, до <strong>10</strong> раз</li>
-            <li>«Если выполняется дольше, остановить через:» — <em>не ограничено</em> (галка <strong>снята</strong>)</li>
-            <li>«Если выполняющаяся задача не завершается по запросу:» — <em>принудительно остановить</em></li>
-          </ul>
-
-          <p>ОК. Задача создана. Теперь правый клик по ней в списке → <strong>«Выполнить»</strong> — поднимется сразу.</p>
-        </div>
-      </details>
-
-      <details style="margin: 12px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">🔍 Как проверить что задача работает</summary>
-        <div style="margin-top: 8px;">
-          <p>В PowerShell:</p>
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;"># Статус задачи
-schtasks /Query /TN XrayDashboard /V /FO LIST | findstr /I "Status User"
-
-# Слушает ли что-то порт 5000
-Get-NetTCPConnection -LocalPort 5000 -State Listen | Format-Table LocalAddress, OwningProcess
-
-# Кто это (должен быть pythonw)
-Get-Process -Id (Get-NetTCPConnection -LocalPort 5000 -State Listen).OwningProcess | Select-Object Name, Path</pre>
-          <p>Открыть <code>http://localhost:5000</code> — должно открыться окно логина.</p>
-        </div>
-      </details>
-
-      <details style="margin: 12px 0; padding: 10px 14px; background: #fde8e8; border-left: 4px solid #c33; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #6a1a1a;">🗑 Как удалить задачу из Планировщика</summary>
-        <div style="margin-top: 8px;">
-          <p>В PowerShell от Администратора:</p>
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em;">schtasks /End /TN XrayDashboard
-schtasks /Delete /TN XrayDashboard /F</pre>
-          <p>Или через GUI: <code>taskschd.msc</code> → найти XrayDashboard → правый клик → «Удалить».</p>
-        </div>
-      </details>
-
-      <details style="margin: 12px 0; padding: 10px 14px; background: #fff8e7; border-left: 4px solid #e80; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #7a5500;">⚠ Почему именно SYSTEM, а не обычный пользователь?</summary>
-        <div style="margin-top: 8px;">
-          <ul>
-            <li><strong>Стартует ДО логина.</strong> Триггер <em>AtStartup</em> у user-аккаунта не сработает пока юзер не зайдёт. SYSTEM запускается сразу после старта Windows — панель будет доступна с момента когда ОС загрузилась.</li>
-            <li><strong>Не умирает при logoff.</strong> Если пользователь вышел из учётки или сменился — user-задача остановится, SYSTEM продолжит работать.</li>
-            <li><strong>Нет проблем с правами файлов</strong> — SYSTEM имеет доступ ко всему. (Юзер должен убедиться что приватный SSH-ключ для роутера лежит там где SYSTEM его прочитает — обычно <code>C:\</code> или <code>D:\</code> подходят; в <code>C:\Users\&lt;имя&gt;\</code> SYSTEM по умолчанию доступа НЕ имеет, ключ оттуда не прочитается.)</li>
-            <li><strong>Защищено от sleep/standby.</strong> User-сессия может уйти в сон, SYSTEM-сервисы продолжают работать в фоне.</li>
-          </ul>
-          <p class="muted"><strong>Минус:</strong> SYSTEM не имеет HOME-папки и стандартных env-vars. Если нужно
-          в <code>config_local.py</code> прописать какие-то пути относительно USERPROFILE — писать абсолютные пути.</p>
-        </div>
-      </details>
+      <p>Передать ссылку на <a href="https://github.com/yuran2000/xkeen-windows-dashboard/releases/latest" target="_blank" rel="noopener noreferrer">страницу выпуска панели</a>. Получатель устанавливает свою копию, задает пароль панели и подключает свой роутер. Инструкции — <a href="#help-install-panel" onclick="openHelpAnchor('help-install-panel'); return false;">Установка панели на Windows</a> и <a href="#help-install-xkeen" onclick="openHelpAnchor('help-install-xkeen'); return false;">Установка XKeen с нуля на новый роутер</a>.</p>
+      <p>В рабочей папке могут храниться приватный SSH-ключ, ссылки подписок, конфигурация и резервные копии. Для распространения подходит чистый пакет выпуска.</p>
     </div>
   </details>
 
-  <details class="help-section">
-    <summary>💻 Установка панели на новый PC (git clone vs ZIP-архив)</summary>
+  <details class="help-section" id="help-install-panel">
+    <summary>💻 Установка панели на Windows</summary>
     <div class="help-body">
-      <p>Эта инструкция — для развёртывания панели на <strong>новом компьютере</strong> (например новый ноутбук, переустановленная Windows или вторая установка на другом ПК). XKeen-роутер уже настроен — теперь нужна панель управления на этом PC.</p>
-
-      <h4>🥇 Путь 1 (рекомендую): git clone</h4>
-      <p>Один раз клонировать репозиторий, потом обновляться двойным кликом на <code>update.bat</code>:</p>
+      <h4>Первый запуск из ZIP</h4>
       <ol>
-        <li>Установить <strong>Git for Windows</strong>: <a href="https://git-scm.com/download/win" target="_blank">git-scm.com</a> (~50MB, 1 минута)</li>
-        <li>Открыть PowerShell в любой папке → выполнить:
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">git clone https://github.com/yuran2000/xkeen-windows-dashboard.git C:\xray-dashboard
-cd C:\xray-dashboard
-.\install.bat</pre>
-        </li>
-        <li><code>install.bat</code> создаст venv, поставит зависимости, скопирует <code>config_local.example.py</code> → <code>config_local.py</code>, откроет в Notepad для редактирования</li>
-        <li>В <code>config_local.py</code> отредактировать: <code>KEENETIC_HOST</code> (IP роутера), <code>KEENETIC_USER</code>, <code>KEENETIC_SSH_KEY</code> (путь к ключу), <code>ADMIN_PASSWORD</code>, при желании — <code>DASHBOARD_PORT</code> (если 5000 занят)</li>
-        <li>Запустить <code>start-bg.bat</code> (фоновый режим) или <code>start.bat</code> (с окном для дебага)</li>
-        <li>Опционально — <code>install_service.bat</code> от админа: панель будет запускаться при boot Windows как Task Scheduler-сервис (auto-чинит SSH-ключ + MS Store Python в v1.5.6+)</li>
-        <li>Открыть <code>http://localhost:5000</code></li>
+        <li>Установить Python 3.10 или новее. Открыть <a href="https://github.com/yuran2000/xkeen-windows-dashboard/releases/latest" target="_blank" rel="noopener noreferrer">страницу выпуска панели</a>, скачать ZIP с исходниками из списка Assets и распаковать в отдельную папку.</li>
+        <li>Запустить <code>install.bat</code>, выбрать свободный порт и дважды ввести новый пароль длиной от 10 символов. Символы пароля при вводе скрыты.</li>
+        <li>Запустить <code>start.bat</code>. Открыть адрес из строки URL, войти под именем <code>admin</code> с заданным паролем. Окно запуска оставить открытым.</li>
       </ol>
-      <p><strong>Обновления потом</strong>: двойной клик на <code>C:\xray-dashboard\update.bat</code> — он сам делает <code>git pull</code> + рестарт сервиса. С v1.6.7 при локальных изменениях auto-stash.</p>
-
-      <h4>🥈 Путь 2 (для разовой установки): ZIP-архив</h4>
-      <p>Если Git ставить не хочется (например на чужой PC, или гость в чужой Windows), можно скачать ZIP:</p>
-      <ul>
-        <li><strong>Последняя версия</strong>: <a href="https://github.com/yuran2000/xkeen-windows-dashboard/archive/refs/heads/main.zip" target="_blank">main.zip</a> (всегда свежайший с main)</li>
-        <li><strong>Конкретная версия</strong>: на странице <a href="https://github.com/yuran2000/xkeen-windows-dashboard/releases" target="_blank">Releases</a> у каждого тега есть «Source code (zip)» и «Source code (tar.gz)»</li>
-      </ul>
-      <p>Распаковать в <code>C:\xray-dashboard\</code> (содержимое одной папки внутри ZIP — переименовать так чтобы было правильно). Дальше как в Путь 1 с шага 3 (<code>install.bat</code>).</p>
-
-      <div style="background:#fff3cd; border-left: 3px solid #f0c200; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-        ⚠ <strong>Что НЕ работает с ZIP-архивом</strong>:
-        <ul style="margin: 4px 0;">
-          <li><code>update.bat</code> — он внутри делает <code>git pull</code> → ошибка «Not a git repository»</li>
-          <li>Все скрипты которые ожидают <code>.git</code> папку</li>
-        </ul>
-        Чтобы потом обновляться нормально — конвертировать папку в git-репозиторий (см. ниже).
-      </div>
-
-      <h4>⚠ ZIP поверх git-папки — НЕ делать!</h4>
-      <p>Если уже установлено через <code>git clone</code> — для обновления использовать <strong>`update.bat`</strong> или <code>git pull</code>, не качать ZIP.</p>
-      <p>Если всё-таки скачал ZIP и разархивировал поверх — что произойдёт:</p>
-      <ul>
-        <li><strong>Tracked файлы</strong> (<code>dashboard.py</code>, <code>update.bat</code>, <code>bootstrap/*</code>) — перезаписаны новой версией ✅</li>
-        <li><strong>Untracked</strong> (<code>config_local.py</code>, <code>.venv/</code>, <code>.ssh/</code>, бэкапы) — не тронуты ✅</li>
-        <li>Папка <code>.git</code> — не тронута (ZIP её не содержит) ✅</li>
-        <li><strong>HEAD остался на старом commit</strong>, а файлы на диске = новая версия → <code>git status</code> покажет «modified: …» (git считает это локальными изменениями, хотя по факту это новая версия из ZIP)</li>
-        <li>При следующем <code>git pull</code> будет конфликт «local changes would be overwritten»</li>
-      </ul>
-      <p><strong>Как починить</strong> если уже сделал ZIP-overlay:</p>
-      <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;"># Вариант 1 (мягкий): запустить update.bat - в v1.6.7+ auto-stash сам решит конфликт.
-# Stash засорится "мусор-копией" - удали потом вручную:
-git stash list                    # будет auto-stash-by-update-...
-git stash drop stash@{0}           # удалить верхний stash
-
-# Вариант 2 (чистый): жёстко выровнять с remote, выбросив локальные "изменения":
-git fetch origin
-git reset --hard origin/main      # config_local.py не тронется (он не tracked)</pre>
-
-      <h4>🔄 Конвертация ZIP-папки в git-репозиторий (для обновлений в будущем)</h4>
-      <p>Если панель ставилась из ZIP, а теперь нужно обновляться через <code>update.bat</code>:</p>
-      <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">cd C:\xray-dashboard
-git init
-git remote add origin https://github.com/yuran2000/xkeen-windows-dashboard.git
-git fetch origin
-git reset --hard origin/main
-git branch -M main</pre>
-      <p>После этого папка превратилась в git checkout последней версии main. <code>update.bat</code> теперь работает. Если на момент конверсии в папке были локальные правки — они потеряются (<code>reset --hard</code> их затрёт). Сделать бэкап файлов перед конверсией если что-то ценное правил руками.</p>
-
-      <h4>📋 Что должно быть в config_local.py (минимум)</h4>
-      <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">KEENETIC_HOST = "192.168.1.1"  # IP роутера
-KEENETIC_USER = "root"
-KEENETIC_SSH_PORT = 222
-KEENETIC_SSH_KEY = r"C:\xray-dashboard\.ssh\id_keenetic"  # путь к приватному ключу
-ADMIN_PASSWORD = "пароль-для-входа-в-панель"
-SECRET_KEY = "случайная-строка-для-flask-сессий-сюда"
-SUBSCRIPTION_TOKEN = "случайная-строка"
-DASHBOARD_PORT = 5000  # опционально, если порт 5000 занят</pre>
-      <p><code>install.bat</code> в v1.4+ сам генерирует случайные <code>SECRET_KEY</code> и <code>SUBSCRIPTION_TOKEN</code> при первой установке. Остальное нужно вписать руками.</p>
-
-      <h4>🔑 SSH-ключ для роутера</h4>
-      <p>Если ключа ещё нет — сгенерировать:</p>
-      <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">ssh-keygen -t ed25519 -f C:\xray-dashboard\.ssh\id_keenetic -N ""</pre>
-      <p>Публичную часть (<code>.pub</code>) скопировать на роутер в <code>/opt/etc/dropbear/authorized_keys</code>. На v1.5.6+ при <code>install_service.bat</code> от админа — скрипт сам предложит скопировать ключ из <code>~/.ssh/</code> в проектную папку с правильными permissions для SYSTEM.</p>
+      <p>При установке через Git клонировать репозиторий в отдельную папку и выполнить те же шаги с <code>install.bat</code> и <code>start.bat</code>. Для portable Windows x64 распаковать готовый пакет выпуска и запустить <code>xray-dashboard.exe</code>. При первом запуске portable создает рядом <code>config.ini</code>. До использования задать в разделе <code>[auth]</code> собственные пароль, секретный ключ сессий и токен подписки, затем перезапустить приложение.</p>
+      <p>Если Keenetic уже настроен, открыть <a href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;">Подключение к роутеру</a>, проверить связь и сохранить. Для нового роутера пройти раздел <a href="#help-install-xkeen" onclick="openHelpAnchor('help-install-xkeen'); return false;">Установка XKeen с нуля на новый роутер</a>.</p>
     </div>
   </details>
 
   <details class="help-section" id="help-install-xkeen">
     <summary>🛠️ Установка XKeen с нуля на новый роутер</summary>
     <div class="help-body">
-      <p>Эта инструкция — для случая, когда есть <strong>новый чистый Keenetic</strong>, на нём ничего нет,
-      и нужно поставить XKeen (xray-клиент) чтобы эта панель могла им управлять.
-      Что в итоге получится: на роутере — пакеты <code>xkeen</code> + <code>xray_s</code>, автозапуск через init.d,
-      конфиги в <code>/opt/etc/xray/configs/</code>, доступ по SSH-ключу.</p>
-
-      <details open style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">📋 Что понадобится</summary>
-        <div style="margin-top: 8px;">
-          <ul>
-            <li><strong>Роутер Keenetic</strong> с поддержкой OPKG (почти все актуальные модели: Giga, Ultra, Hero, Hopper, Sprinter, …). Проверить можно в Web → Управление → Общие настройки → Компоненты — должен быть пункт «Менеджер пакетов OPKG».</li>
-            <li><strong>USB-флешка ≥ 4 ГБ</strong> (лучше 16+ ГБ, ext4). На неё установится Entware/OPKG и сам XKeen. Кинетик с ней работает в режиме <code>/opt</code>-mount, так что флешка должна быть всегда подключена.</li>
-            <li><strong>KeeneticOS</strong> актуальной версии (3.6+ как минимум, 4.x лучше). Обновить можно через Web → Управление → Общие настройки → Обновить.</li>
-          </ul>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">💾 Шаг 1. Подготовить USB-флешку (форматировать в ext4 на PC)</summary>
-        <div style="margin-top: 8px;">
-          <p>Флешка должна быть в формате <strong>ext4</strong> — это обязательное требование Entware/OPKG для <code>/opt</code>-маунта. NTFS и FAT32 не подойдут. Windows не умеет форматировать в ext4 нативно, поэтому нужна сторонняя программа:</p>
-
-          <ul>
-            <li><strong><a href="https://www.minitool.com/partition-manager/partition-wizard-home.html" target="_blank" rel="noopener">MiniTool Partition Wizard Free</a></strong> — бесплатная Windows-программа. Запустить → ПКМ на флешке → Format → File System: <strong>Ext4</strong> → OK → Apply.</li>
-            <li>Альтернатива: WSL2 (<code>wsl --mount &lt;диск&gt; --bare</code> + <code>mkfs.ext4</code>) или загрузочный Linux-USB.</li>
-          </ul>
-
-          <p><strong>Все данные на флешке будут стёрты.</strong> Использовать чистую флешку или ту что не жалко (минимум 1 ГБ, лучше 4+ ГБ).</p>
-
-          <div style="background: #e7f5ff; border-left: 3px solid #3498db; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            💡 <strong>Не вытаскивать флешку в Windows после форматирования</strong>, чтобы скопировать туда установщик — Windows не умеет писать в ext4 без сторонних драйверов. <strong>Папку <code>install</code> и сам файл-установщик загрузим через Web UI Keenetic на Шаге 3</strong> — роутер с ext4 работает нативно.
-          </div>
-
-          <p>На этом этап «PC» закончен. Дальше всё через Web UI Keenetic.</p>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">📦 Шаг 2. Установить компонент OPKG в KeeneticOS</summary>
-        <div style="margin-top: 8px;">
-          <p>Web → <strong>Управление → Общие настройки → Изменить набор компонентов</strong> (кнопка «Изменить набор компонентов»). В разделе «Утилиты и сервисы» найти и поставить галку:</p>
-          <ul>
-            <li><strong>Менеджер пакетов OPKG</strong> (обязательно)</li>
-            <li><strong>Модули ядра для USB-накопителей: ext4</strong> (если ещё не включён)</li>
-            <li><strong>Доступ к командной строке (CLI)</strong> — для входа по SSH</li>
-          </ul>
-          <p>Нажать «Установить обновление» и подождать — роутер скачает компоненты и перезагрузится.</p>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">⚙ Шаг 3. Установить Entware через Web UI Keenetic (папка <code>install</code> + tar.gz)</summary>
-        <div style="margin-top: 8px;">
-          <p>Воткнуть ext4-флешку (из Шага 1) в USB-порт роутера. Дальше всё через Web UI Keenetic — НЕ нужно вытаскивать флешку обратно в Windows.</p>
-
-          <ol>
-            <li>Открыть Web UI: <code>http://{{ keenetic_settings.current.host or '192.168.1.1' }}</code></li>
-            <li><strong>«Управление» → «Приложения»</strong> → флешка видна в списке USB-накопителей (по имени тома)</li>
-            <li>Кликнуть на флешку — откроется файловый менеджер. <strong>Создать папку <code>install</code></strong> в корне флешки. Имя точное, lowercase.</li>
-            <li>Скачать на PC <strong>Entware-установщик</strong>: <a href="https://github.com/Corvus-Malus/XKeen/releases" target="_blank" rel="noopener">github.com/Corvus-Malus/XKeen/releases</a> → файл <code>mipsel-installer.tar.gz</code> (для MT7621-роутеров — Giga/Ultra/Hero/Hopper/Sprinter; для другой архитектуры см. таблицу в README репозитория).</li>
-            <li><strong>Через Web UI Keenetic загрузить</strong> <code>mipsel-installer.tar.gz</code> в созданную папку <code>install/</code> (drag&amp;drop или кнопка «Загрузить»).</li>
-            <li><strong>«Настройки» → «OPKG»</strong> (этот раздел появляется только после установки компонента из Шага 2!) → в выпадающем списке «Накопитель» выбрать свою флешку → <strong>«Применить»</strong>.</li>
-            <li>Keenetic найдёт <code>install/mipsel-installer.tar.gz</code> и развернёт Entware на флешке. Прогресс видно в <strong>«Диагностика»</strong> (журнал событий). Занимает ~3-5 минут.</li>
-          </ol>
-
-          <div style="background:#e7f5ff; border-left: 3px solid #3498db; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            💡 <strong>Что это за tar.gz и почему именно он</strong>: <code>mipsel-installer.tar.gz</code> от Corvus-Malus — это <strong>Entware-установщик</strong> (базовая система <code>opkg</code> + <code>busybox</code> + <code>dropbear</code>), НЕ сам XKeen. После Entware флешка станет <code>/opt</code>-маунтом, и на неё можно ставить любые пакеты через <code>opkg install</code>. XKeen поставим следующим, через installer jameszeroX (Шаг 6).
-          </div>
-
-          <div style="background:#fff8e7; border-left: 3px solid #e80; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            ⚠️ <strong>Если флешка не видна в «Управление → Приложения»</strong> — проверить Шаг 2 (компонент «Модули ядра для USB-накопителей: ext4» должен быть включён). Без этого компонента KeeneticOS не распознаёт ext4-разделы.
-          </div>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">🔐 Шаг 4. SSH на роутер :222 + смена пароля + зависимости</summary>
-        <div style="margin-top: 8px;">
-          <p>После установки Entware на флешку (Шаг 3) Keenetic автоматически поднимает <strong>dropbear из Entware</strong> на порту <code>222</code>. <strong>Не путать</strong> с системным SSH Keenetic на порту 22 — там другой shell (<code>ndm</code>-CLI), другие учётки и совсем другая система.</p>
-
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p 222</pre>
-
-          <p>Дефолтный пароль <code>root</code> на свежем dropbear: <code>keenetic</code>. <strong>СРАЗУ ПОМЕНЯТЬ</strong>:</p>
-
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">passwd root</pre>
-
-          <p>Поставить зависимости которые понадобятся для XKeen-installer:</p>
-
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">opkg update
-opkg install curl tar unzip
-opkg install ca-bundle ca-certificates</pre>
-
-          <p>Это потянет ~30 MB зависимостей (libcurl, openssl, libnghttp2, libzstd и др.) — 1-2 минуты. Это нормально, происходит автоматически.</p>
-
-          <div style="background:#e7f5ff; border-left: 3px solid #3498db; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            💡 <strong>SSH-ключи лучше пароля</strong>. Сгенерировать на PC ключ <code>ssh-keygen -t ed25519</code>, скопировать публичную часть в <code>/opt/etc/dropbear/authorized_keys</code> на роутере, отключить парольный вход. См. подраздел «🔧 Подключение к роутеру» в этой панели.
-          </div>
-        </div>
-      </details>
-
-      <details open style="margin: 10px 0; padding: 10px 14px; background: #fff8e7; border-left: 4px solid #e80; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #7a5500;">📥 Шаг 5. Скачать Xray-mips32le ВРУЧНУЮ (важно!)</summary>
-        <div style="margin-top: 8px;">
-          <p>Это <strong>самая частая грабля</strong> на MT7621-роутерах. XKeen-installer от jameszeroX иногда некорректно определяет архитектуру и скачивает <code>mips32</code> (big-endian) или <code>mips32-softfloat</code> вместо правильного <code>mips32le</code> — xray падает с <code>SIGSEGV</code> при запуске.</p>
-
-          <p>Чтобы избежать — скачаем правильный binary <strong>заранее</strong>, потом скажем installer'у пропустить его загрузку:</p>
-
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">cd /tmp
-curl -L -O https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-mips32le.zip
-unzip -o Xray-linux-mips32le.zip
-./xray version
-# Должно показать: Xray ... (...) linux/mipsle — БЕЗ SIGSEGV
-
-# Положить в /opt/sbin
-mkdir -p /opt/sbin
-cp /tmp/xray /opt/sbin/xray
-chmod +x /opt/sbin/xray
-/opt/sbin/xray version</pre>
-
-          <div style="background:#fde8e8; border-left: 3px solid #c33; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            ⚠ <strong>unzip обязательно с флагом <code>-o</code></strong>. Без него при повторном запуске будет интерактивный prompt «replace? [y/n]» — если следующая команда вставится как ответ, скрипт ломается.
-          </div>
-
-          <p class="muted">💡 На свежей Entware-установке детекция архитектуры в xkeen-installer обычно работает правильно. Но безопаснее ВСЕГДА класть xray руками заранее — даёт 100% контроль над binary + гарантирует проверенную версию.</p>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">📦 Шаг 6. Запустить XKeen-installer (jameszeroX) с пропуском Xray</summary>
-        <div style="margin-top: 8px;">
-          <p>Теперь когда наш проверенный <code>/opt/sbin/xray</code> уже лежит — можем запустить installer и сказать ему «не качать xray, использовать существующий»:</p>
-
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">sh -c "$(curl -sSL https://raw.githubusercontent.com/jameszeroX/XKeen/main/install.sh)"</pre>
-
-          <p>Будет несколько prompt'ов — ответы такие:</p>
-
-          <table style="border-collapse: collapse; margin: 8px 0; width: 100%;">
-            <thead>
-              <tr style="background: #f0f0f0;">
-                <th style="border: 1px solid #ccc; padding: 6px 10px; text-align: left;">Prompt</th>
-                <th style="border: 1px solid #ccc; padding: 6px 10px; text-align: left;">Ответ</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr><td style="border: 1px solid #ccc; padding: 6px 10px;">«Какую версию XKeen»</td><td style="border: 1px solid #ccc; padding: 6px 10px;"><code>1</code> (Stable)</td></tr>
-              <tr><td style="border: 1px solid #ccc; padding: 6px 10px;">«Выбрать ядро проксирования»</td><td style="border: 1px solid #ccc; padding: 6px 10px;"><code>1</code> (Xray)</td></tr>
-              <tr><td style="border: 1px solid #ccc; padding: 6px 10px;"><strong>«Выбрать номер релиза Xray»</strong></td><td style="border: 1px solid #ccc; padding: 6px 10px;"><strong><code>0</code></strong> (ПРОПУСТИТЬ — у нас уже свой)</td></tr>
-              <tr><td style="border: 1px solid #ccc; padding: 6px 10px;">«Действия для GeoSite»</td><td style="border: 1px solid #ccc; padding: 6px 10px;"><code>1</code> (Установить все)</td></tr>
-              <tr><td style="border: 1px solid #ccc; padding: 6px 10px;">«Действия для GeoIP»</td><td style="border: 1px solid #ccc; padding: 6px 10px;"><code>1</code> (Установить все)</td></tr>
-              <tr><td style="border: 1px solid #ccc; padding: 6px 10px;">«Автообновление GeoFile»</td><td style="border: 1px solid #ccc; padding: 6px 10px;"><code>1</code> (Включить cron)</td></tr>
-            </tbody>
-          </table>
-
-          <div style="background:#fde8e8; border-left: 3px solid #c33; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            ⚠ <strong>Пункт «0. Пропустить загрузку»</strong> работает ТОЛЬКО если <code>/opt/sbin/xray</code> уже существует. Если ввести 0 при пустой <code>/opt/sbin/</code> — installer скажет «Невозможно установить XKeen без ядра» и отменит установку. Поэтому Шаг 5 обязателен ДО Шага 6.
-          </div>
-
-          <p>После установки проверить:</p>
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">xkeen -status
-ls -la /opt/etc/xray/configs/
-/opt/sbin/xray version</pre>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">🚀 Шаг 7. Развернуть наши скрипты через панель (Bootstrap)</summary>
-        <div style="margin-top: 8px;">
-          <p>XKeen-installer ставит сам xray + GeoFile + базовую структуру конфигов. Но <strong>watchdog</strong> (failover между каналами), <strong>05_routing.template.json</strong> (с placeholder'ами AI/YT/DIRECT/BLOCK/GeoIP) и <strong>watchdog.config</strong> нужно положить отдельно. Делаем одной кнопкой через эту панель:</p>
-
-          <ol>
-            <li>На PC открыть эту панель (<code>http://localhost:{{ cfg.DASHBOARD_PORT or 5000 }}/xkeen</code>)</li>
-            <li>Раскрыть секцию <strong>«🔧 Подключение к роутеру»</strong> в конце страницы → прописать IP роутера, порт <code>222</code>, путь к SSH-ключу → <strong>«🔌 Проверить связь»</strong> → должно показать «✅ Связь есть»</li>
-            <li>Раскрыть <strong>«🚀 Развернуть на чистом XKeen»</strong> → <strong>«Показать план»</strong></li>
-            <li>Все галочки уже выставлены правильно — на свежей установке <strong>галочку «Перезаписать существующие файлы» ставить НЕ нужно</strong>. С v1.4.9 наш bootstrap сам подменяет шаблонный <code>04_outbounds.json</code> от XKeen-installer'а (374 байта, только комментарии) на минимальный с <code>direct + block</code>, даже без галочки.</li>
-            <li>Нажать <strong>«✅ Применить выбранное»</strong></li>
-          </ol>
-
-          <p>Что произойдёт:</p>
-          <ul>
-            <li><code>watchdog.sh</code> → <code>/opt/etc/xray/watchdog.sh</code> + chmod +x</li>
-            <li><code>05_routing.template.json</code> → <code>/opt/etc/xray/configs.bak/</code></li>
-            <li><code>watchdog.config</code> → <code>/opt/etc/xray/watchdog.config</code> (дефолтный с PRIMARY=direct)</li>
-            <li><code>04_outbounds.json</code> ← дефолтный с <code>direct + block</code> outbounds</li>
-            <li><code>outbound_meta.json</code>, <code>subscription_meta.json</code> ← пустые JSON если их нет</li>
-            <li>Cron-запись <code>*/1 * * * * /opt/etc/xray/watchdog.sh</code></li>
-            <li>Лог-директория <code>/opt/var/log/xray/</code></li>
-            <li>Политика <code>XKeen</code> в Keenetic, если её нет: создаётся с выходом через провайдера, к ней привязываются все устройства домашней сети (гостевая сеть и устройства с другой политикой не трогаются), XKeen перезапускается и подхватывает её метку — шаг 8 делать не нужно</li>
-            <li>Kill-switch политики XKeen (хук <code>netfilter.d</code> + cron)</li>
-            <li><code>tcpdump</code> из Entware (необязательно — для улик сбоя канала у watchdog)</li>
-          </ul>
-
-          <div style="background:#fff3cd; border-left: 3px solid #f0c200; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            ⚠ <strong>Когда галочка «Перезаписать» нужна</strong>: только при <strong>полном сбросе</strong> уже работающей установки (см. раздел «🔄 Полный сброс конфигов» ниже) — тогда галочка нужна чтобы перетереть существующие <code>watchdog.config</code> / <code>05_routing.template.json</code>. На свежей установке (только что после <code>xkeen -i</code>) — НЕ ставить. Если подписка и outbound'ы уже добавлены — тем более НЕ ставить (они потеряются).
-          </div>
-        </div>
-      </details>
-
-      <details open style="margin: 10px 0; padding: 10px 14px; background: #fff8e7; border-left: 4px solid #e80; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #7a5500;">🌐 Шаг 8. Политика «XKeen» в Keenetic — панель создаёт её на шаге 7 (ниже — ручной путь на всякий случай)</summary>
-        <div style="margin-top: 8px;">
-          <div style="background:#eefbe5; border-left: 3px solid #2a7; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            ✅ <strong>Обычно этот шаг делать не нужно</strong>: «🚀 Развернуть на чистом XKeen» (шаг 7) сам создаёт политику <code>XKeen</code>, привязывает к ней все устройства домашней сети и перезапускает XKeen. Устройства, подключённые позже, идут напрямую — их добавлять в «👥 Клиенты». Ручной путь ниже — если политику нужно настроить иначе или развёртывание её не создало.
-          </div>
-          <p>XKeen-installer создаёт всё на стороне Entware (xray, конфиги, iptables-правила) — но <strong>политика доступа в Keenetic Web UI им НЕ добавляется</strong>. Без неё ни один клиент не получит метку fwmark, без fwmark XKeen-iptables не сработает, и трафик пойдёт мимо xray.</p>
-
-          <div style="background:#fde8e8; border-left: 3px solid #c33; padding: 10px 14px; margin: 10px 0; font-size: 0.92em;">
-            🔴 <strong>Имя политики должно быть СТРОГО <code>XKeen</code></strong> (case-sensitive, без пробелов, без префиксов/суффиксов). XKeen-installer ищет политику по <em>description</em> ровно «XKeen» — при другом имени fwmark не подцепится и xray-перехват не сработает. Внутреннее имя политики у Keenetic своё (Policy0/Policy1/Policy2…) — его не править, оно генерируется автоматически.
-          </div>
-
-          <p><strong>Часть A — Создать политику</strong>:</p>
-          <ol>
-            <li>Web-интерфейс роутера: <code>http://{{ keenetic_settings.current.host or '192.168.1.1' }}</code></li>
-            <li>Раздел <strong>«Сетевые правила» → «Приоритеты подключений»</strong> → вкладка <strong>«Политики доступа в интернет»</strong></li>
-            <li>«<strong>+ Добавить политику</strong>» → <strong>имя: <code>XKeen</code></strong> (только так!)</li>
-            <li>В списке подключений политики отметь <strong>провайдера (или нескольких)</strong> — например <code>ROSTELEKOM</code> / <code>Подключение Ethernet</code>. Это нужно как fallback на случай если xray ляжет.<br>
-              <span style="color:#777; font-size:0.9em;">⚠ <strong>«Интерфейс xray» в этом списке НЕ появится</strong> — xray работает на уровне iptables в обход маршрутизации Keenetic. Не искать его и не отмечать ничего лишнего.</span></li>
-            <li>«<strong>Сохранить</strong>»</li>
-          </ol>
-
-          <p><strong>Часть B — Привязать клиентов к политике</strong> (без этого xray не получит ни одного пакета!):</p>
-          <ol>
-            <li>В том же разделе перейти на вкладку <strong>«Применение политик»</strong></li>
-            <li>Найти созданную политику <code>XKeen</code> → «<strong>+ Добавить цель</strong>»</li>
-            <li>Выбрать <strong>«Клиент»</strong> (для одного устройства) или <strong>«Сеть»</strong> (для подсети, например <code>192.168.1.0/24</code> чтобы весь LAN)</li>
-            <li>При выборе «Клиент» отметь нужные устройства из списка (можно несколько) → «<strong>Сохранить</strong>»</li>
-          </ol>
-
-          <div style="background:#eefbe5; border-left: 3px solid #2a7; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            💡 <strong>Кто привязан — тот через xray, кто нет — мимо.</strong> Не привязывать к политике XKeen то, чему VPN не нужен: принтеры, IoT-розетки, IP-камеры (если им не нужен удалённый доступ из-за границы), гостевой Wi-Fi. Каждый лишний клиент в политике XKeen — это нагрузка на CPU роутера (особенно на MT7621-классе типа Keenetic Hopper/Giga/Ultra). Список фактически привязанных клиентов — в секции <strong>«👥 Клиенты в политике XKeen»</strong> на главной /xkeen.
-          </div>
-
-          <div style="background:#fde8e8; border-left: 3px solid #c33; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            ⚠ <strong>Применение политик тяжёлое</strong>. Web UI может зависнуть на 1-2 минуты пока Keenetic пересобирает fwmark/routing-таблицы. <strong>Не нажимать повторно</strong>, не reboot'й роутер. Подождать.
-          </div>
-
-          <p><strong>Проверка</strong>: открыть <a href="https://2ip.ru" target="_blank">2ip.ru</a> с клиента, привязанного к политике XKeen, — должен показаться IP <strong>VPN-сервера</strong> (или провайдера VPN-канала), а не домашнего провайдера. С клиента, который НЕ в политике, — IP домашнего провайдера.</p>
-
-          <p style="font-size:0.88em; color:#666;">📚 Источник: <a href="https://github.com/Corvus-Malus/XKeen" target="_blank">README Corvus-Malus/XKeen</a> раздел «Предварительные настройки», а также <a href="https://jameszero.net/faq-xkeen.htm" target="_blank">FAQ jameszero</a>.</p>
-        </div>
-      </details>
-
-      <details open style="margin: 10px 0; padding: 10px 14px; background: #fff8e7; border-left: 4px solid #e80; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #7a5500;">💾 Шаг 9. Сохранить PRIMARY в UI (ОБЯЗАТЕЛЬНЫЙ нюанс!)</summary>
-        <div style="margin-top: 8px;">
-          <p>После Bootstrap (Шаг 7) в <code>watchdog.config</code> лежит <code>PRIMARY_TAG="vless-reality"</code> — placeholder, который вряд ли совпадает с реальным outbound'ом. Нужно явно выбрать и <strong>обязательно сохранить</strong>:</p>
-
-          <ol>
-            <li>В UI открыть секцию <strong>«🎯 Основное и резервное подключение»</strong></li>
-            <li>В dropdown <strong>«🛡️ Основной канал (PRIMARY)»</strong> выбрать:
-              <ul>
-                <li><strong>«🌐 Напрямую без VPN»</strong> — если подписки ещё нет (минимальная рабочая конфигурация: трафик идёт через провайдера, VPN не нужен), или</li>
-                <li>Конкретный VPN-канал из подписки (например <code>provider-a-nl</code>) — если подписку уже добавил.</li>
-              </ul>
-            </li>
-            <li><strong>ОБЯЗАТЕЛЬНО нажать зелёную кнопку «💾 Сохранить PRIMARY»</strong> под dropdown'ом!</li>
-            <li>Через ≤1 мин watchdog подхватит и:
-              <ul>
-                <li>В шапке исчезнет «⚠ работаем через резерв»</li>
-                <li><code>xkeen -status</code> покажет «Прокси-клиент xray запущен в режиме Hybrid» (в XKeen 1.x — «Mixed»)</li>
-              </ul>
-            </li>
-          </ol>
-
-          <div style="background:#fde8e8; border-left: 3px solid #c33; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            ⚠ <strong>Грабля</strong>: выбор в dropdown НЕ сохраняется автоматически. Только клик «💾 Сохранить PRIMARY» записывает в watchdog.config. Без него xray ругается «outbound tag not found», в UI висит «PRIMARY () недоступен», ничего не работает.
-          </div>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">📡 Шаг 10. Добавить VLESS-подписку (опционально, если есть платный провайдер)</summary>
-        <div style="margin-top: 8px;">
-          <p>При PRIMARY=direct всё уже работает — Шаг 10 не нужен. Подписка нужна для платного VPN-провайдера (3X-UI, Provider A/B/C/D и т.п.).</p>
-
-          <ol>
-            <li>Получить у провайдера <strong>subscription URL</strong> (обычно начинается с <code>https://...sub=...</code>, при открытии в браузере отдаёт base64 со списком серверов)</li>
-            <li>В UI открыть секцию <strong>«📡 Обновить из подписки»</strong></li>
-            <li>Вписать URL → <strong>«🔍 Предпросмотр»</strong> → видно, сколько outbound'ов добавится</li>
-            <li><strong>«📥 Скачать и обновить»</strong></li>
-            <li>После обновления outbound'ы видны сгруппированными по подписке (с цветными бейджами)</li>
-          </ol>
-
-          <p>После этого PRIMARY можно поменять на конкретный сервер из подписки в Шаге 9. И настроить AI-sticky / YT-sticky на нужные каналы.</p>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">🔁 Опционально. Перезагрузка роутера + удаление залипшей политики через Keenetic CLI</summary>
-        <div style="margin-top: 8px;">
-          <p>После Шага 8 (применения политики) Web UI может стать тормозным. Часто помогает <strong>reboot роутера</strong> — после него load average падает с 30 до 3, swap очищается, CPU idle вырастает с 0% до ~20%.</p>
-
-          <p>Если в Web UI создалась <strong>пустая или сломанная политика</strong> которую невозможно удалить через интерфейс (Web виснет) — удалить через Keenetic CLI:</p>
-
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;"># Зайти в Keenetic CLI (НЕ Entware!) на :22 как admin
-ssh admin@{{ keenetic_settings.current.host or '192.168.1.1' }}
-
-# В Keenetic CLI shell:
-show ip policy           # покажет список политик с их именами
-# Найди в выводе строку типа: Policy "XKeen-Policy" ...
-no ip policy XKeen-Policy
-system configuration save
-exit</pre>
-
-          <div style="background:#fff3cd; border-left: 3px solid #f0c200; padding: 8px 12px; margin: 8px 0; font-size: 0.9em;">
-            💡 В имени политики важно <strong>точное</strong> совпадение. Использовать имя ровно так, как его показывает <code>show ip policy</code>. Если в имени пробелы — кавычки: <code>no ip policy "My Policy"</code>.
-          </div>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #f0f9ff; border-left: 4px solid #0288d1; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #01579b;">📊 Производительность MT7621 — нормативы и тревожные показатели</summary>
-        <div style="margin-top: 8px;">
-          <p>После установки + работающего xray на MT7621-роутерах CPU может казаться загруженным — это нормально, потому что нагрузка идёт не от xray (он почти 0% CPU), а от ядра при роутинге через iptables TPROXY-цепочки.</p>
-
-          <table style="border-collapse: collapse; margin: 8px 0; width: 100%;">
-            <thead><tr style="background: #f0f0f0;"><th style="border:1px solid #ccc; padding: 6px 10px; text-align: left;">Метрика</th><th style="border:1px solid #ccc; padding: 6px 10px; text-align: left;">Нормально</th><th style="border:1px solid #ccc; padding: 6px 10px; text-align: left;">Тревожно (reboot)</th></tr></thead>
-            <tbody>
-              <tr><td style="border:1px solid #ccc; padding: 6px 10px;">Load average</td><td style="border:1px solid #ccc; padding: 6px 10px;">2-5</td><td style="border:1px solid #ccc; padding: 6px 10px;">&gt; 10</td></tr>
-              <tr><td style="border:1px solid #ccc; padding: 6px 10px;">CPU idle</td><td style="border:1px solid #ccc; padding: 6px 10px;">10-30%</td><td style="border:1px solid #ccc; padding: 6px 10px;">&lt; 5%</td></tr>
-              <tr><td style="border:1px solid #ccc; padding: 6px 10px;">RAM used</td><td style="border:1px solid #ccc; padding: 6px 10px;">40-70%</td><td style="border:1px solid #ccc; padding: 6px 10px;">&gt; 90%</td></tr>
-              <tr><td style="border:1px solid #ccc; padding: 6px 10px;">Swap used</td><td style="border:1px solid #ccc; padding: 6px 10px;">0-5%</td><td style="border:1px solid #ccc; padding: 6px 10px;">&gt; 30% (особенно на USB-флешке)</td></tr>
-            </tbody>
-          </table>
-
-          <p><strong>Рекомендация</strong>: reboot роутера раз в неделю. Linux на embedded не любит длинный uptime, swap копится. Не применять «Применить» в Web UI Keenetic чаще раза в минуту — каждый раз тяжёлая пересборка iptables.</p>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #e8f5e9; border-left: 4px solid #2e7d32; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1b4d1f;">💾 Бэкапы — лучший способ страховки</summary>
-        <div style="margin-top: 8px;">
-          <p>В этой панели есть секция <strong>«💾 Бэкап и восстановление»</strong> — она снимает все XKeen-настройки роутера в один JSON-файл. <strong>Делать бэкап после каждой стабильной конфигурации</strong>:</p>
-
-          <ul>
-            <li>✅ Сразу после успешной установки + первой настройки</li>
-            <li>✅ После добавления подписки и настройки PRIMARY/FAILOVER/AI/YT</li>
-            <li>✅ Перед массовыми изменениями (правка template, удаление BLOCK_DOMAINS и т.п.)</li>
-            <li>✅ Перед обновлением Xray-binary</li>
-          </ul>
-
-          <p>Кнопкой <strong>«💾 Создать бэкап»</strong> — скачается файл вида <code>xkeen-backup-2026-05-18-13-00.json</code>. Сохранять в надёжное место (Google Drive, Dropbox).</p>
-          <p>Если эксперимент сломал работу — <strong>«🔄 Восстановить из файла»</strong> → выбрать нужный бэкап → за 5 секунд возврат в рабочее состояние. Без потери подписки, outbound'ов, доменов и т.п.</p>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fafafa; border-left: 4px solid #36a; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #1f3d6b;">🔄 Полный сброс конфигов / откат к чистому состоянию</summary>
-        <div style="margin-top: 8px;">
-          <p>Если эксперименты привели в неисправное состояние и проще «снести всё, начать заново»:</p>
-
-          <h4 style="margin: 8px 0;">Опция A — Только template (если поломан routing)</h4>
-          <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">cp /opt/etc/xray/configs.bak/05_routing.template.json.bak-min /opt/etc/xray/configs.bak/05_routing.template.json
-/opt/etc/xray/watchdog.sh
-xkeen -restart</pre>
-          <p>Сохраняет watchdog.config, outbounds, подписки. Восстанавливает только template.</p>
-
-          <h4 style="margin: 8px 0;">Опция B — Полный bootstrap (потеря подписки)</h4>
-          <ol>
-            <li><strong>Сохранить URL подписки</strong> в блокнот: <code>cat /opt/etc/xray/subscription_meta.json</code> на роутере</li>
-            <li>В UI → «🚀 Развернуть на чистом XKeen» → ✅ галочка «Перезаписать» → «✅ Применить»</li>
-            <li>Это сбросит watchdog.config / 04_outbounds.json / 05_routing.template.json к дефолтам. <strong>Подписка теряется</strong>.</li>
-            <li>Добавить подписку заново через «📡 Обновить из подписки»</li>
-            <li>Настроить PRIMARY/AI/YT через UI</li>
-          </ol>
-
-          <h4 style="margin: 8px 0;">Опция C — Snапшот из бэкапа</h4>
-          <p>Если есть свежий бэкап (см. выше) — просто восстановить из него. Это самый надёжный путь, без потери данных.</p>
-        </div>
-      </details>
-
-      <details style="margin: 10px 0; padding: 10px 14px; background: #fff8e7; border-left: 4px solid #e80; border-radius: 4px;">
-        <summary style="cursor: pointer; font-weight: 700; color: #7a5500;">🆘 Если что-то пошло не так — полный список граблей</summary>
-        <div style="margin-top: 8px;">
-          <ul>
-            <li><strong>Раздел «OPKG» не появился в Web → Настройки</strong> — проверить что в Шаге 2 поставил компонент «Менеджер пакетов OPKG» (после установки нужна перезагрузка роутера). Раздел появляется только после этого.</li>
-            <li><strong>Флешка не видна в Web → Управление → Приложения</strong> — нужен компонент «Модули ядра для USB-накопителей: ext4» (Шаг 2). NTFS/FAT32 для <code>/opt</code> не подойдут — обязательно ext4, отформатированный на PC через MiniTool Partition Wizard (Шаг 1).</li>
-            <li><strong>«Применить» в Web → Настройки → OPKG не запускает установку</strong> — проверить что: (1) папка точно называется <code>install</code> (lowercase, не <code>Install</code>); (2) файл точно <code>mipsel-installer.tar.gz</code> (не переименован, не распакован); (3) он лежит ВНУТРИ папки <code>install/</code>, не в корне флешки.</li>
-            <li><strong>XKeen-installer (Шаг 6) ругается на сеть</strong> — на роутере должен быть выход в интернет (не через XKeen). Проверить что обычный VPN отключён, и роутер ходит наружу.</li>
-            <li><strong>xray даёт SIGSEGV / runtime crash при запуске</strong> — это арх-mismatch (xkeen-installer скачал mips32 BE вместо mips32le). Решение — Шаг 5 (скачать xray-mips32le вручную) + Шаг 6 (installer с ответом 0 «пропустить ядро»).</li>
-            <li><strong>«Невозможно установить XKeen без ядра»</strong> при ответе 0 в installer — это значит <code>/opt/sbin/xray</code> ещё не существует. Сначала Шаг 5 (положить xray руками), потом Шаг 6.</li>
-            <li><strong>После Шага 6 нет <code>/opt/sbin/xkeen</code></strong> — установка прервалась (sigint / нет интернета / нехватка места). <code>xkeen -dk</code> (deinstall) и снова с Шага 6.</li>
-            <li><strong><code>xkeen -status</code> показывает «не запущен»</strong> — см. логи: <code>/opt/var/log/xray/error.log</code> + <code>logread | grep -i xray</code>. Самые частые причины: битый <code>05_routing.json</code> (Шаг 7 с галочкой «Перезаписать» должен помочь), отсутствует direct/block в <code>04_outbounds.json</code>, ссылка на несуществующий outbound.</li>
-            <li><strong>XKeen запущен, но трафик идёт мимо</strong> (2ip.ru показывает IP провайдера) — частые причины: <br>
-                <strong>(а)</strong> Шаг 8 Часть A не сделан или политика названа НЕ <code>XKeen</code> (case-sensitive!) — без точного совпадения description XKeen-installer не подцепит fwmark; <br>
-                <strong>(б)</strong> Шаг 8 Часть B не сделан — политика создана, но ни одного клиента к ней не привязано во вкладке «Применение политик»; <br>
-                <strong>(в)</strong> Клиент, с которого проверяется 2ip.ru, — НЕ привязан к политике XKeen (она whitelist'ная: кто не привязан, тот через провайдера напрямую). Проверить привязки в секции «👥 Клиенты в политике XKeen» на главной /xkeen.</li>
-            <li><strong>В шапке «PRIMARY () недоступен»</strong> — Шаг 9 не сделан (не нажата «💾 Сохранить PRIMARY»).</li>
-            <li><strong>Web UI Keenetic завис после применения политики</strong> — это нормально на 1-2 минуты (пересборка iptables). Если затянулось — reboot роутера через ndmsv2 SSH (admin@host:22 → <code>system reboot</code>) или через Web UI Управление.</li>
-            <li><strong>Залипшая пустая политика, нельзя удалить через Web UI</strong> — через Keenetic CLI (см. опциональный шаг «Удаление политики через Keenetic CLI»).</li>
-            <li><strong>«unzip: replace?» / прерывание prompt'ом</strong> — всегда использовать <code>unzip -o</code> (force overwrite, без интерактивности).</li>
-            <li><strong>Telegram Desktop виснет на «Connecting»</strong> — это IP-only-проблема. Доменные правила его не ловят, нужна GeoIP-категория <code>telegram</code> (Discord направляется только доменными правилами — категории discord в geoip.dat нет). См. подраздел «🩻 v2fly категории и 🌍 GeoIP-категории» выше.</li>
-            <li><strong>geoip:telegram не работает (xkeen в Mixed/Hybrid + в error.log <code>code not found</code>)</strong> — в установленном <code>geoip.dat</code> нет категории (база «только страны»). XKeen 2.0 обычно сам держит расширенную базу (<code>xkeen -ug</code> ежедневно); если секция «🌍 GeoIP-категории» показывает, что категории telegram нет, — там же кнопка «📥 Установить / обновить расширенный geoip.dat». ⚠ Если в Mixed/Hybrid но в error.log пусто — это просто другой режим работы XKeen, VPN при этом работает. Проверить через <code>curl https://checkip.amazonaws.com</code> с устройства в политике XKeen — должен показать VPN-IP.</li>
-            <li><strong>Полная переустановка</strong> — <code>xkeen -remove</code> снесёт всё подчистую (xray + конфиги + cron). Можно начать заново с Шага 5.</li>
-          </ul>
-          <p class="muted">💡 Актуальная официальная документация и обсуждение проблем — в Telegram-канале XKeen
-          (поиск по слову «XKeen» в Telegram) и в README пакета: <code>cat /opt/share/doc/xkeen/README</code> после установки.</p>
-        </div>
-      </details>
-
+      <p>Для первого подключения достаточно чистой панели, совместимого Keenetic и собственного выхода VLESS или подписки. Резервная копия понадобится при переносе ранее сохраненной конфигурации.</p>
+      <h4>1. Подготовить Keenetic и Entware</h4>
+      <p>Определить точную модель и ревизию роутера по маркировке KN. В руководстве этой модели проверить поддержку OPKG, нужный накопитель, файловую систему и архитектуру архива Entware. Для установки на USB подготовить пустой накопитель ext4. Форматирование удаляет содержимое. Установить компоненты поддержки OPKG и файловой системы, поместить архив Entware для своей модели в папку <code>install</code> и выбрать накопитель в настройках OPKG. Дождаться завершения в системном журнале Keenetic. <a href="https://support.keenetic.com/titan/kn-1811/en/20980.html" target="_blank" rel="noopener noreferrer">Руководство Keenetic с выбором модели</a>.</p>
+      <h4>2. Установить XKeen и подготовить SSH</h4>
+      <p>По <a href="https://github.com/Corvus-Malus/XKeen" target="_blank" rel="noopener noreferrer">инструкции XKeen</a> установить XKeen с ядром <b>Xray</b>, конфигурациями и геобазами для своей модели. Проверить работу Entware и вход по SSH. Создать пару ключей на ПК, установить на роутер публичную часть для пользователя Entware. Закрытый ключ остается на ПК. <a href="#ssh-key-guide" onclick="openHelpAnchor('ssh-key-guide'); return false;">Как получить SSH-ключ и записать его на роутер</a>.</p>
+      <h4>3. Подключить панель</h4>
+      <p>Открыть <a href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;">Подключение к роутеру</a>. Указать адрес роутера, порт SSH Entware, пользователя и путь к закрытому ключу. Нажать <b>Проверить связь</b>, затем <b>Сохранить</b>. Если проверка связи не удалась, сверить эти четыре поля. Для нового ПК с уже настроенным роутером достаточно этого шага и проверки существующих каналов.</p>
+      <h4>4. Развернуть структуру на чистом XKeen</h4>
+      <p>В подключении нажать <a href="#btn-bootstrap-preview" onclick="openHelpAnchor('btn-bootstrap-preview'); return false;">Показать план развертывания</a>. Проверить результат предварительной проверки и список изменений. Оставить выключенным <b>Перезаписать существующие файлы</b>. В плане есть сторож, шаблон маршрутов, базовые выходы direct и block для пустого списка, расписание и защита политики. Установка <code>tcpdump</code> из Entware необязательна.</p>
+      <p>Если политика <code>XKeen</code> отсутствует, панель может создать ее и привязать устройства домашней сети. Гостевые устройства и устройства с уже назначенной другой политикой пропускаются. Проверить выбранные пункты до нажатия <b>Применить выбранное</b>. Дождаться журнала примененных действий.</p>
+      <h4>5. Добавить первый выход и выбрать основной канал</h4>
+      <p>Для одного выхода открыть <a href="#payload" onclick="openHelpAnchor('payload'); return false;">Добавить новый outbound</a> и импортировать свою ссылку VLESS или JSON. Для подписки открыть <a href="#sub-url" onclick="openHelpAnchor('sub-url'); return false;">Обновить из подписки</a>, ввести URL, оставить <b>Добавить новые</b>, нажать <b>Предпросмотр</b>, проверить изменения и нажать <b>Скачать и обновить</b>.</p>
+      <p>Открыть <a href="#select-primary" onclick="openHelpAnchor('select-primary'); return false;">Основное и резервное подключение</a>, выбрать добавленный выход и нажать <b>Сохранить PRIMARY</b>. Если нужен прямой доступ через провайдера, выбрать <b>Напрямую без VPN</b>. Проверить после обновления страницы, что сохранился выбранный канал. В разделе клиентов политики проверить привязку тестового устройства, затем открыть с него сайт и сверить канал и результат диагностики в панели.</p>
+      <h4>Если роутер уже настроен</h4>
+      <p>После проверки связи открыть список выходов и убедиться, что панель прочитала существующие каналы. Сохранить снимок текущей конфигурации. При сообщении об отставании структуры просмотреть предлагаемые изменения. Для восстановления своего снимка см. <a href="#help-backup" onclick="openHelpAnchor('help-backup'); return false;">Бэкап и восстановление</a>.</p>
     </div>
   </details>
 
@@ -17514,30 +16717,10 @@ xkeen -restart</pre>
   <details class="help-section" id="help-backup">
     <summary>💾 Бэкап и восстановление</summary>
     <div class="help-body">
-      <h4>Snapshot одним файлом</h4>
-      <p>Раздел <strong>«💾 Бэкап и восстановление»</strong> наверху страницы умеет за один клик:</p>
-      <ul>
-        <li><strong>🔽 Скачать бэкап</strong> — собирает все XKeen-конфиги с роутера (<code>/opt/etc/xray/configs/*</code> + <code>outbound_meta.json</code> + <code>subscription_meta.json</code> + <code>watchdog.config</code>) в один JSON-файл. Можно сохранять локально, в облако, передавать.</li>
-        <li><strong>💾 Сохранить на диск</strong> — пишет тот же snapshot в <code>C:\xray-dashboard\backups\xkeen-snapshot-manual-&lt;timestamp&gt;.json</code> (рядом с автоматическими если настроены).</li>
-        <li><strong>🔄 Восстановить из файла</strong> — обратная операция: выбрать JSON-файл → панель заливает все конфиги обратно на роутер и перезапускает xray. Используется при миграции на новый роутер, откате после сломанной правки, передаче друзьям.</li>
-      </ul>
-
-      <h4>Автоматизировать ежедневный snapshot (опционально)</h4>
-      <p>Скрипт <code>xkeen_snapshot_daily.py</code> рядом с <code>dashboard.py</code> делает то же что кнопка «💾 Сохранить на диск», но без UI — можно запустить через Task Scheduler:</p>
-      <pre style="background:#1e1e1e; color:#ddd; padding:10px 12px; border-radius:4px; font-size:0.85em; overflow-x:auto;">schtasks /Create /TN "XkeenSnapshotDaily" /TR "C:\xray-dashboard\.venv\Scripts\python.exe C:\xray-dashboard\xkeen_snapshot_daily.py" /SC DAILY /ST 23:05 /RU SYSTEM /RL HIGHEST</pre>
-      <p>Файлы будут копиться в <code>C:\xray-dashboard\backups\xkeen-snapshot-YYYYMMDD-HHMMSS.json</code> (скрипт сам ротирует, держит последние 14).</p>
-
-      <h4>Что внутри snapshot'а</h4>
-      <p>Это plain JSON со всеми XKeen-конфигами роутера: <code>01_log</code>, <code>02_dns</code>, <code>03_inbounds</code>, <code>04_outbounds</code>, <code>05_routing</code>, <code>06_dns_servers</code>, <code>07_observatory</code> + sidecar-файлы (<code>outbound_meta.json</code>, <code>subscription_meta.json</code>, <code>watchdog.config</code>). Один файл = полный state роутера.</p>
-
-      <h4>Если всё совсем плохо — восстановление с нуля</h4>
-      <p>Если потерял и панель и snapshot — но роутер живой:</p>
-      <ol>
-        <li>На любом PC поставить панель из архива (см. «📦 Передать панель другу»).</li>
-        <li>В «🔧 Подключение к роутеру» ввести IP/SSH-ключ → «🔌 Проверить связь».</li>
-        <li>В «📋 Все outbounds» видны все конфиги с роутера — ничего не потерялось.</li>
-      </ol>
-      <p>Если потерял и роутер — нужен последний snapshot + новый роутер с XKeen (см. «🛠️ Установка XKeen с нуля» → «🚀 Развернуть на чистом XKeen» → «🔄 Восстановить из файла»).</p>
+      <p>В разделе <b>Бэкап и восстановление</b> кнопка <b>Сохранить snapshot на диск</b> сохраняет ручной снимок в папке backups панели. <b>Скачать в Downloads</b> передает снимок браузеру.</p>
+      <p>Ручной снимок включает файлы конфигурации XKeen, правила Telegram для устройств и выход для автодобавления, в том числе состояние «Выключено». Старый снимок без этой настройки сохраняет текущее значение автодобавления. Снимок может содержать ключи доступа и ссылки подписок. Хранить его в закрытом месте.</p>
+      <p>Для восстановления подключить панель к подготовленному роутеру, выбрать свой JSON-файл и нажать <b>Восстановить из файла</b>. Операция записывает конфигурацию и может перезапустить Xray. Проверить результат в панели и с клиентского устройства.</p>
+      <p>Для ежедневных снимков предусмотрен отдельный скрипт <code>xkeen_snapshot_daily.py</code>. Его архив хранится в папке backups. При переносе настроек панели использовать ручной снимок.</p>
     </div>
   </details>
 
@@ -23683,9 +22866,9 @@ async function makeSiteReachable(btn) {
     .then(async response => {
       if (!response.ok) throw new Error('Не удалось загрузить компьютеры и выходы.');
       const data = await response.json();
-      options(device, [...data.devices, { value: 'manual', label: 'Другой компьютер по IP' }], 'Выбери компьютер');
+      options(device, [...data.devices, { value: 'manual', label: 'Другой компьютер по IP' }], 'Выбрать компьютер');
       devices = new Map(data.devices.map(row => [row.value, row.name]));
-      options(exit, data.exits, 'Выбери выход');
+      options(exit, data.exits, 'Выбрать выход');
       showRules(data.rules);
       showSuggestions(data);
       auto.replaceChildren(new Option('Выключено', ''),
@@ -23845,39 +23028,54 @@ async function makeSiteReachable(btn) {
       b.addEventListener('click', () => showPage(idx));
       return b;
     };
-    // 🔍 Поиск: фильтрует пункты сайдбара + ГЛУБОКИЙ поиск по заголовкам/инлайн-блокам ВСЕХ
-    // страниц (включая те, что не вынесены в сайдбар: «📋 Лог watchdog», подзаголовки
-    // «🎛 Каналы и текущее состояние…» и т.п.). Совпадения — списком под полем; клик открывает
-    // нужную страницу, разворачивает <details>, скроллит к цели и подсвечивает её.
     const search = document.createElement('input');
-    search.type = 'search'; search.className = 'xk-search'; search.placeholder = '🔍 Поиск (разделы, заголовки, лог…)';
+    search.type = 'search';
+    search.className = 'xk-search';
+    search.placeholder = 'Поиск по настройкам и помощи';
+    search.setAttribute('aria-label', search.placeholder);
     aside.appendChild(search);
-    const results = document.createElement('div'); results.className = 'xk-search-results'; results.style.display = 'none';
+    const results = document.createElement('div');
+    results.className = 'xk-search-results';
+    results.id = 'xk-search-results';
+    results.hidden = true;
+    search.setAttribute('aria-controls', results.id);
     aside.appendChild(results);
 
-    // Индекс «якорей»: заголовки и сворачиваемые блоки внутри каждой страницы.
-    const deepIndex = [];
-    (function buildDeepIndex(){
-      const pageTitle = {};
-      items.forEach(it => {
-        pageTitle[it.idx] = it.title;
-        (it.subs || []).forEach(s => { pageTitle[s.idx] = it.title + ' › ' + s.title; });
-      });
-      const seen = new Set();
-      main.querySelectorAll('.xk-page').forEach(pg => {
+    const normalize = text => text.toLowerCase().replace(/\u0451/g, 'е').replace(/\s+/g, ' ').trim();
+    const pageTitle = new Map();
+    items.forEach(item => {
+      pageTitle.set(String(item.idx), item.title);
+      item.subs.forEach(sub => pageTitle.set(String(sub.idx), item.title + ' › ' + sub.title));
+    });
+
+    function buildSearchIndex() {
+      const index = [];
+      const headings = 'h2,h3,h4,h5,summary,[data-xk-sub]';
+      for (const pg of main.querySelectorAll('.xk-page')) {
         const page = pg.dataset.page;
-        const sec = pageTitle[page] || '';
-        pg.querySelectorAll('h2, h3, h4, summary, [data-xk-sub]').forEach(el => {
-          let label = el.getAttribute('data-xk-sub') || cleanSum(el);
-          if (!label) return;
-          if (label.length > 90) label = label.slice(0, 90) + '…';
-          const key = page + '|' + label.toLowerCase();
-          if (seen.has(key)) return;
-          seen.add(key);
-          deepIndex.push({ label: label, low: label.toLowerCase(), page: page, el: el, sec: sec });
-        });
-      });
-    })();
+        const help = !!pg.querySelector('details.help-section');
+        const section = pageTitle.get(page) || '';
+        const seen = new Set();
+        const selector = headings + (help ? ',p,li,td,pre,dt,dd' : ',label,button,a.btn,.subtitle,[aria-label]');
+        for (const el of pg.querySelectorAll(selector)) {
+          // Формы содержат значения подписок и имен устройств. Индексировать только подпись.
+          if (el.closest('dialog,[role="dialog"],[id$="-modal"],script,style,[hidden]')) continue;
+          if (!help && el.closest('pre,tbody') && !el.matches('label,button')) continue;
+          if (el.matches('summary') && el.querySelector('h2')) continue;
+          const copy = el.dataset.xkSub ? document.createElement('span') : el.cloneNode(true);
+          copy.querySelectorAll('input,textarea,select,script,style,[hidden],ul,ol,table').forEach(n => n.remove());
+          const label = (el.dataset.xkSub || el.getAttribute('aria-label') || copy.textContent || '').replace(/\s+/g, ' ').trim();
+          if (!label) continue;
+          const title = el.matches('button,label') ? el.title : '';
+          const low = normalize(label + (title ? ' ' + title : ''));
+          if (seen.has(low)) continue;
+          seen.add(low);
+          index.push({label, low, page, el, sec: section, path: normalize(section), help,
+                      heading: el.matches(headings + ',label,button')});
+        }
+      }
+      return index;
+    }
 
     function gotoAnchor(rec){
       showPage(rec.page);
@@ -23888,33 +23086,76 @@ async function makeSiteReachable(btn) {
       rec.el.classList.add('xk-hit'); setTimeout(() => { try { rec.el.classList.remove('xk-hit'); } catch(e){} }, 2000);
     }
 
-    function renderDeepResults(q){
-      q = (q || '').trim().toLowerCase();
-      results.innerHTML = '';
-      if (q.length < 2) { results.style.display = 'none'; return; }
-      const hits = deepIndex.filter(r => r.low.indexOf(q) >= 0).slice(0, 18);
-      if (!hits.length) { results.style.display = 'none'; return; }
-      const hdr = document.createElement('div'); hdr.className = 'xk-sr-hdr'; hdr.textContent = '🎯 Найдено на страницах:';
-      results.appendChild(hdr);
-      hits.forEach(r => {
-        const b = document.createElement('button');
-        b.type = 'button'; b.className = 'xk-sr-item';
-        const l = document.createElement('span'); l.className = 'xk-sr-label'; l.textContent = r.label;
-        const s = document.createElement('span'); s.className = 'xk-sr-sec'; if (r.sec) s.textContent = r.sec;
-        b.appendChild(l); b.appendChild(s);
-        b.title = r.label + (r.sec ? ' — ' + r.sec : '');
-        b.addEventListener('click', () => gotoAnchor(r));
-        results.appendChild(b);
-      });
-      results.style.display = '';
+    let searchIndex;
+    function renderDeepResults(query) {
+      const q = normalize(query);
+      results.replaceChildren();
+      results.hidden = !q;
+      if (!q) return;
+      if (!searchIndex) searchIndex = buildSearchIndex();
+      const words = q.split(' ');
+      const hits = searchIndex.filter(hit => words.every(w => hit.low.includes(w) || hit.path.includes(w))
+                                          && words.some(w => hit.low.includes(w)));
+      function rank(hit) {
+        if (hit.low === q) return 0;
+        if (hit.heading && hit.low.includes(q)) return 1;
+        if (hit.low.includes(q)) return 2;
+        return hit.heading ? 3 : 4;
+      }
+      hits.sort((a, b) => rank(a) - rank(b));
+      const status = document.createElement('div');
+      status.className = 'xk-sr-hdr';
+      status.setAttribute('role', 'status');
+      results.appendChild(status);
+      status.textContent = hits.length ? 'Совпадений: ' + hits.length : 'Совпадений нет';
+      for (const help of [false, true]) {
+        const group = hits.filter(hit => hit.help === help);
+        if (!group.length) continue;
+        const heading = document.createElement('div');
+        heading.className = 'xk-sr-hdr';
+        heading.textContent = help ? 'Помощь' : 'Настройки';
+        results.appendChild(heading);
+        const box = document.createElement('div');
+        results.appendChild(box);
+        let count = 0;
+        const more = document.createElement('button');
+        more.className = 'xk-sr-item';
+        more.type = 'button';
+        more.textContent = 'Показать еще';
+        function appendMatches() {
+          group.slice(count, count + 6).forEach(hit => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'xk-sr-item';
+            const label = document.createElement('span');
+            label.className = 'xk-sr-label';
+            const labelText = normalize(hit.label);
+            const firstWord = words.find(word => labelText.includes(word));
+            const offset = firstWord ? Math.max(0, labelText.indexOf(firstWord) - 30) : 0;
+            label.textContent = (offset ? '…' : '') + hit.label.slice(offset);
+            const section = document.createElement('span');
+            section.className = 'xk-sr-sec';
+            section.textContent = hit.sec;
+            button.append(label, section);
+            button.title = hit.label;
+            button.addEventListener('click', () => gotoAnchor(hit));
+            box.appendChild(button);
+          });
+          count += 6;
+          more.hidden = count >= group.length;
+        }
+        appendMatches();
+        more.addEventListener('click', appendMatches);
+        results.appendChild(more);
+      }
     }
 
     function filterNav(q){
-      q = (q || '').trim().toLowerCase();
+      q = normalize(q);
       const searching = q.length > 0;
       aside.querySelectorAll('.xk-nav-item, .xk-sub-item, .xk-subsub-item').forEach(b => {
-        const hay = ((b.title || '') + ' ' + (b.textContent || '')).toLowerCase();
-        b.style.display = (!searching || hay.indexOf(q) >= 0) ? '' : 'none';
+        const hay = normalize((b.title || '') + ' ' + (b.textContent || ''));
+        b.style.display = (!searching || q.split(' ').every(word => hay.includes(word))) ? '' : 'none';
       });
       aside.querySelectorAll('.xk-cat, .xk-subgroup').forEach(l => { l.style.display = searching ? 'none' : ''; });
       aside.querySelectorAll('.xk-subgroup-box, .xk-subwrap, .xk-subwrap2').forEach(c => {
@@ -23922,7 +23163,12 @@ async function makeSiteReachable(btn) {
         c.style.display = (!searching || vis) ? '' : 'none';
       });
     }
-    search.addEventListener('input', () => { filterNav(search.value); renderDeepResults(search.value); });
+    function refreshSearch() { filterNav(search.value); renderDeepResults(search.value); }
+    search.addEventListener('input', refreshSearch);
+    search.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { search.value = ''; refreshSearch(); }
+      if (event.key === 'Enter') results.querySelector('button')?.click();
+    });
 
     const byCat = {};
     items.forEach(it => { (byCat[it.cat] = byCat[it.cat] || []).push(it); });
@@ -24007,7 +23253,7 @@ async function makeSiteReachable(btn) {
       '.xk-search-results{margin:-4px 0 8px;border:1px solid #d3d9e0;border-radius:6px;background:#fbfdff;max-height:46vh;overflow-y:auto;}' +
       '.xk-sr-hdr{font-size:0.68em;font-weight:800;text-transform:uppercase;letter-spacing:0.05em;color:#5689bd;padding:6px 10px 3px;}' +
       '.xk-sr-item{display:block;width:100%;text-align:left;border:none;background:none;border-top:1px solid #eef2f7;padding:6px 10px;cursor:pointer;}' +
-      '.xk-sr-item:hover{background:#eef5ff;}' +
+      '.xk-sr-item[hidden]{display:none;}.xk-sr-item:hover,.xk-sr-item:focus-visible{background:#eef5ff;}' +
       '.xk-sr-label{display:block;font-size:0.84em;color:#1f3d6b;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
       '.xk-sr-sec{display:block;font-size:0.7em;color:#8a93a0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}' +
       '.xk-hit{animation:xkHit 2s ease-out;border-radius:6px;}' +
