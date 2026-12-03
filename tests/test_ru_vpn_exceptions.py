@@ -143,6 +143,9 @@ def main():
         html = page.get_data(as_text=True)
         assert 'data-xk-sub="🔀 Домены .ru через VPN" data-xk-page-id="ru-vpn"' in html
         assert html.count('id="ru-vpn-exceptions"') == 1
+        assert "addRuVpnPreset('pikabu')" in html
+        assert 'id="ru-vpn-save-status" class="subtitle" role="status"' in html
+        assert 'placeholder="site.ru"></textarea>' in html
         assert 'href="#ru-vpn-exceptions"' in html
 
     print("test_ru_vpn_exceptions: OK")

@@ -13793,6 +13793,9 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     <div class="domain-section-body" style="padding: 12px 16px;">
       <p class="subtitle">Указать сайты в зоне .ru, которые должны идти через VPN. Остальные .ru по базовому правилу идут напрямую.</p>
       <form id="ru-vpn-exceptions" onsubmit="saveRuVpnExceptions(this); return false;">
+        <div style="margin-bottom: 8px;">
+          <button type="button" class="btn btn-sm" style="margin: 2px; background: #8e44ad;" aria-controls="ru-vpn-domains" onclick="addRuVpnPreset('pikabu')">Пикабу</button>
+        </div>
         <label for="ru-vpn-domains">Домены .ru, по одному на строку</label>
         <textarea id="ru-vpn-domains" name="domains" rows="4" style="width: 100%;" placeholder="site.ru">{{ targets.ru_vpn_domains | join('\n') }}</textarea>
         <p><label><input type="checkbox" name="subdomains" value="1" {% if targets.ru_vpn_subdomains %}checked{% endif %}> Включая поддомены</label></p>
@@ -13845,6 +13848,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
           </p>
         {% endif %}
         <button class="btn btn-sm" type="submit">Сохранить исключения</button>
+        <p id="ru-vpn-save-status" class="subtitle" role="status"></p>
         <p class="subtitle">Исключения применяются для клиентов политики XKeen после списков «Блокировать» и «Напрямую». Пустой список отключает исключения.</p>
       </form>
     </div>
@@ -20932,6 +20936,19 @@ function _formatBytes(b) {
   return v.toFixed(v >= 10 ? 0 : 1) + ' ' + units[i];
 }
 
+const RU_VPN_PRESETS = {
+  pikabu: ['pikabu.ru', 'cs6.pikabu.ru', 'cs16.pikabu.ru', 'cs19.pikabu.ru'],
+};
+
+function addRuVpnPreset(name) {
+  const domains = document.getElementById('ru-vpn-domains');
+  const preset = RU_VPN_PRESETS[name];
+  const current = domains.value.trimEnd();
+  const existing = new Set(current.split(/[\s,]+/).map(domain => domain.toLowerCase().replace(/\.$/, '')));
+  const missing = preset.filter(domain => !existing.has(domain));
+  if (missing.length) domains.value = [current, ...missing].filter(Boolean).join('\n');
+}
+
 function renderRuVpnChain() {
   const mode = document.getElementById('ru-vpn-mode');
   if (!mode) return;
@@ -20942,21 +20959,34 @@ function renderRuVpnChain() {
 
 async function saveRuVpnExceptions(form) {
   const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  const status = form.querySelector('#ru-vpn-save-status');
+  const label = button.textContent;
   button.disabled = true;
+  button.textContent = 'Сохранение…';
+  status.textContent = 'Ожидание применения и проверки связи с роутером.';
   try {
     const data = new FormData(form);
     if (data.get('ru_chain_mode') === 'custom') {
       for (const tag of CHAIN_STATE.ru.tags) data.append('ru_reserve', tag);
     }
     const res = await apiCall('/api/xkeen/set-ru-vpn-exceptions', data);
-    flash(res.ok, res.ok ? res.stdout : 'Исключения .ru не сохранены', res.stderr);
     if (res.ok) {
+      button.textContent = 'Сохранено';
+      status.textContent = res.stdout || 'Исключения сохранены.';
       setTimeout(() => location.reload(), 1800);
       return;
     }
-  } catch (e) {
-    flash(false, 'Ошибка сохранения исключений .ru', String(e));
+    if (res.pending) {
+      button.textContent = 'Ожидание результата…';
+      status.textContent = 'Итог пока неизвестен. Проверить список после обновления страницы.';
+      return;
+    }
+    status.textContent = res.stderr || res.error || 'Сохранение исключений не удалось.';
+  } catch {
+    status.textContent = 'Ответ панели не получен. Перед повторным сохранением следует сверить список.';
   }
+  button.textContent = label;
   button.disabled = false;
 }
 
