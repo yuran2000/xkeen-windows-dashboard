@@ -132,3 +132,8 @@ PROFILES = [
     #     "url": "vless://UUID@EXTERNAL_IP:2053?security=reality&flow=xtls-rprx-vision&fp=chrome&pbk=PBKEY&sid=SID&sni=web.max.ru&type=tcp#MY-HOME"
     # },
 ]
+
+# Папка сводки локального монитора Claude Code и Codex. Пустое значение использует
+# %LOCALAPPDATA%/AIAccessWatch пользователя панели. Для задачи панели под SYSTEM
+# указать папку пользователя, запустившего монитор. Из нее читается только last-run.json.
+AI_ACCESS_WATCH_STATE_DIR = ""

@@ -110,6 +110,29 @@ qf = re.search(r"if not is_keenetic_reachable\(\):(.*?)\n    else:", src, re.S).
 qf_keys = set(re.findall(r'^\s+"([a-z0-9_]+)":', qf, re.M))
 check("quick-fail targets ⊇ get_watchdog_targets", set(t.keys()) <= qf_keys, str(sorted(set(t.keys()) - qf_keys)))
 
+
+# Also check first Save without the bootstrap wizard, with config reads and writes mocked.
+saved_config = ROUTER["config"].copy()
+try:
+    ROUTER["config"].clear()
+    prepared = D.keenetic_get_watchdog_targets()
+    check("new router has prepared AI list", prepared["ai_domains"] == list(D.AI_STARTER_DOMAINS))
+    check("new router has no AI exit yet", prepared["ai_tag"] is None)
+    result = D.keenetic_write_watchdog_config({"FORCE_MODE": "auto"})
+    check("first save seeds AI domains", result["ok"] and
+          ROUTER["config"]["AI_DOMAINS"].split() == list(D.AI_STARTER_DOMAINS))
+    check("first unrelated save leaves AI exit unassigned", ROUTER["config"]["AI_TAG"] == "")
+    for saved in ("", "custom.example"):
+        ROUTER["config"]["AI_DOMAINS"] = saved
+        result = D.keenetic_write_watchdog_config({"AI_TAG": "nl-1"})
+        check("save preserves an existing AI list " + repr(saved), result["ok"] and
+              ROUTER["config"]["AI_DOMAINS"] == saved and
+              D.keenetic_get_watchdog_targets()["ai_domains"] == saved.split())
+finally:
+    ROUTER["config"] = saved_config
+    del ROUTER["written"][-3:]
+
+
 # ---------- state v29: fields / deep ----------
 w = D.keenetic_get_watchdog(deep_hold_sec=1800)
 check("wd fields parsed", w["fields"].get("DFGN_DEAF") == "1" and w["fields"].get("EFFECTIVE_FOREIGN") == "de-1", str(w["fields"])[:200])

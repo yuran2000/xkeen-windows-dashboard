@@ -37,7 +37,7 @@ cron */1 → watchdog.sh: . watchdog.config → пробы → state-машин�
 | `PRIMARY_TAG` | пусто → routing берёт `direct`; запись без ключа — legacy `vless-reality` | set-target/primary | `primary_tag` |
 | `FAILOVER_TAGS` | `""`; запись без ключа — legacy `provider-a-nl` | set-target/primary, /failover, set-failover-chain, sync, remove-subscription | `failover_tags`, `failover_tag` |
 | `AI_TAG` | `""`; запись без ключа — `provider-a-nl` | set-target/ai | `ai_tag` |
-| `AI_DOMAINS`, `AI_EXT_CATEGORIES`, `AI_IP_RANGES` | bootstrap: домены с гео-сервисами для AI-пробы, CIDR AI-провайдеров | set-ai-domains, -ext-categories, -ip-ranges | `ai_domains`, `ai_ext_categories`, `ai_ip_ranges` |
+| `AI_DOMAINS`, `AI_EXT_CATEGORIES`, `AI_IP_RANGES` | первичный конфиг: пресеты Codex, Claude, Antigravity и геосервисы AI-пробы. Bootstrap также включает CIDR Anthropic | set-ai-domains, -ext-categories, -ip-ranges | `ai_domains`, `ai_ext_categories`, `ai_ip_ranges` |
 | `AI_FAIL_BLOCK` | `1`; записью не дефолтится | set-ai-fail-block | `ai_fail_block` (нет → True) |
 | `AI_FAILOVER_TAGS`, `AI_CHAIN_ALLOW_RU` | `""`, `0` явно | set-channel-chain kind=ai | `ai_failover_tags`, `ai_chain_allow_ru` |
 | `YT_TAG`, `YT_DOMAINS`, `YT_EXT_CATEGORIES` | `""`; bootstrap: домены YouTube | set-target/yt, set-yt-* | `yt_tag`, `yt_domains`, `yt_ext_categories` |

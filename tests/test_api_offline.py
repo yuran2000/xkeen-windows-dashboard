@@ -251,6 +251,36 @@ j = client.post("/api/keenetic/bootstrap-apply", json={"keys": ["killswitch"], "
 check("bootstrap apply killswitch", j.get("ok") and any(l["key"] == "killswitch" and l["ok"] for l in j.get("log", [])), str(j)[:300])
 check("bootstrap installed hook", ROUTER["hook"] and "KS_MODE=protect" in ROUTER["hook"])
 
+
+# A fresh bootstrap seeds only the selected providers and keeps AI exit selection explicit.
+wd_path = "/opt/etc/xray/watchdog.config"
+j = client.post("/api/keenetic/bootstrap-apply",
+                json={"keys": ["watchdog_config"], "overwrite_existing": False}).get_json()
+check("bootstrap apply watchdog config", j.get("ok") and wd_path in ROUTER["files"])
+wd_config = D._parse_watchdog_config(ROUTER["files"].get(wd_path, ""))
+expected_ai = {
+    "openai.com", "chatgpt.com", "oaiusercontent.com", "oaistatic.com", "sora.com",
+    "claude.ai", "anthropic.com", "claudeusercontent.com", "statsig.com",
+    "featureassets.org", "featuregates.org",
+    "daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com", "aicode.googleapis.com",
+    "country.is", "ipinfo.io", "ip-api.com",
+}
+check("bootstrap AI domains exact", set(wd_config.get("AI_DOMAINS", "").split()) == expected_ai)
+check("bootstrap no automatic AI exit", wd_config.get("AI_TAG") == "")
+
+for saved in ("", "custom.example"):
+    saved_config = f'AI_DOMAINS="{saved}"\n'
+    ROUTER["files"][wd_path] = saved_config
+    with patch.object(D, "keenetic_ssh", side_effect=lambda command, **kwargs: (
+        {"ok": True, "stdout": str(len(saved_config)), "stderr": "", "code": 0}
+        if command.startswith(f"test -e {wd_path} &&") else fake_ssh(command, **kwargs)
+    )):
+        j = client.post("/api/keenetic/bootstrap-apply",
+                        json={"keys": ["watchdog_config"], "overwrite_existing": False}).get_json()
+    check("bootstrap preserves an existing AI list " + repr(saved),
+          j.get("ok") and ROUTER["files"].get(wd_path) == saved_config)
+
+
 # ---------- diagnose ----------
 j = client.get("/api/xkeen/diagnose").get_json()
 ids = [c["id"] for c in j.get("checks", [])]

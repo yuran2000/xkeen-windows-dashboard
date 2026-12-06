@@ -87,6 +87,13 @@
 
 ### 4.5. Template, структура, бэкапы, настройки, CLI, диагностика
 
+- `GET /api/xkeen/ai-region-status` (`api_xkeen_ai_region_status`) — сводка об изменениях трех фиксированных публичных списков. Анонимное чтение справки и запись локального кэша, без обращения к роутеру.
+- `GET /api/xkeen/ai-access-monitor` — время проверки и обезличенные сигналы локального монитора Claude Code и Codex.
+- `GET /api/xkeen/ai-tls-probe.py` — загрузка автономного TLS-скрипта из исходной панели.
+- `GET/POST /api/xkeen/ai-tls-report/<provider>` — чтение и прием ограниченного JSON-отчета с устройства. Только локальный файл, без сетевого замера на стороне панели.
+- `GET /api/xkeen/ai-route-check/<provider>` (`api_xkeen_ai_route_check`) — только чтение явных правил для выбранного сервиса.
+
+
 | Путь | Методы | Функция | Что делает | Роутер |
 |---|---|---|---|---|
 | `/api/xkeen/routing-template-rules` | GET | `api_xkeen_routing_template_rules` | базовые правила template | R |

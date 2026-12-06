@@ -26,6 +26,10 @@ import sys
 import time as _time_mod
 from concurrent.futures import ThreadPoolExecutor
 
+from ai_error_codes import validated_error_codes
+from ai_region_watch import AI_PROVIDERS, region_status as ai_region_status
+from ai_tls_probe import validate_report as validate_tls_report
+
 # ── Вендоренный rkn_checker (папка rkn_checker/, см. rkn_checker/VENDOR.md) ──
 # Послойная диагностика блокировок (DNS/TCP/TLS/HTTP) для секции «Почему не
 # работает сайт». Импорт защищён: если пакета или зависимости requests нет — секция
@@ -223,7 +227,7 @@ import dashboard_update
 
 # ============== ВЕРСИЯ ПАНЕЛИ ==============
 # Version of the loaded source. The updater also uses it to validate the release tag.
-_VERSION_FALLBACK = "1.4.12"
+_VERSION_FALLBACK = "1.4.13"
 _DASHBOARD_SOURCE_SHA256 = ""
 _DASHBOARD_BUILD = ""
 if not getattr(sys, "frozen", False):
@@ -3050,6 +3054,17 @@ def keenetic_read_watchdog_config():
     return _parse_watchdog_config(r["stdout"])
 
 
+AI_STARTER_PRESETS = {
+    "openai": ("openai.com", "chatgpt.com", "oaiusercontent.com", "oaistatic.com", "sora.com"),
+    "claude": ("claude.ai", "anthropic.com", "claudeusercontent.com", "statsig.com",
+               "featureassets.org", "featuregates.org"),
+    "antigravity": AI_PROVIDERS["antigravity"]["hosts"],
+}
+AI_STARTER_DOMAINS = ("country.is", "ipinfo.io", "ip-api.com") + tuple(sorted(
+    {domain for preset in AI_STARTER_PRESETS.values() for domain in preset}
+))
+
+
 def keenetic_get_watchdog_targets(strict=False):
     """Возвращает все поля из watchdog.config для UI: PRIMARY/FAILOVER/AI/DIRECT.
 
@@ -3058,6 +3073,7 @@ def keenetic_get_watchdog_targets(strict=False):
     strict=False (default) — сбой чтения даёт все роли None: годится только для
     отображения, НЕ для решений об удалении."""
     cfg_d = keenetic_read_watchdog_config()
+    is_new_config = cfg_d == {}
     if cfg_d is None:
         if strict:
             return None
@@ -3085,7 +3101,7 @@ def keenetic_get_watchdog_targets(strict=False):
         m = re.search(r"-?\d+", (cfg_d.get(key, "") or ""))
         return int(m.group(0)) if m else default
     _deep_en_raw = (cfg_d.get("DEEP_PROBE_ENABLE", "") or "").strip()
-    ai_domains_str = cfg_d.get("AI_DOMAINS", "")
+    ai_domains_str = " ".join(AI_STARTER_DOMAINS) if is_new_config else cfg_d.get("AI_DOMAINS", "")
     ai_domains_list = [d.strip() for d in re.split(r"[\s,]+", ai_domains_str) if d.strip()]
     yt_domains_str = cfg_d.get("YT_DOMAINS", "")
     yt_domains_list = [d.strip() for d in re.split(r"[\s,]+", yt_domains_str) if d.strip()]
@@ -3304,6 +3320,9 @@ def keenetic_write_watchdog_config(updates, stage_id=None):
             # дефолты+updates и потерять домены каналов / TG-токен / пороги.
             return {"ok": False, "stderr": "watchdog.config не прочитался с роутера (SSH-сбой/таймаут) — запись отменена, чтобы не затереть текущие настройки. Повторить позже."}
         # Defaults если первый раз
+        if not cur:
+            cur["AI_TAG"] = ""
+            cur["AI_DOMAINS"] = " ".join(AI_STARTER_DOMAINS)
         if "PRIMARY_TAG" not in cur: cur["PRIMARY_TAG"] = "vless-reality"
         if "FAILOVER_TAGS" not in cur: cur["FAILOVER_TAGS"] = "provider-a-nl"
         if "AI_TAG" not in cur: cur["AI_TAG"] = "provider-a-nl"
@@ -5264,6 +5283,8 @@ def xkeen_page():
         ru_vpn_active=_ru_vpn_active_for_targets(routing, targets),
         watchdog=watchdog,
         targets=targets,
+        ai_starter_presets=AI_STARTER_PRESETS,
+        ai_starter_domains=AI_STARTER_DOMAINS,
         vless_tags=vless_tags,
         vless_options=vless_options,
         vless_option_groups=vless_option_groups,
@@ -5284,6 +5305,287 @@ def xkeen_page():
         chain_tag_info=chain_tag_info,  # v1.0.99 — справка по каналам для редактора цепочек
     )
 
+
+ANTIGRAVITY_API_DOMAINS = AI_PROVIDERS["antigravity"]["hosts"]
+
+
+def _read_antigravity_state(path):
+    try:
+        with open(path, encoding="utf-8") as stream:
+            value = json.load(stream)
+        if isinstance(value, dict):
+            return value
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+@app.route("/api/xkeen/antigravity-monitor")
+@requires_auth
+def api_xkeen_antigravity_monitor():
+    """Read the local monitor's status without exposing its log or Telegram settings."""
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return jsonify({"available": False})
+    root = os.path.join(local, "AntigravityWatch")
+    run = _read_antigravity_state(os.path.join(root, "last-run.json"))
+    checked_at = run.get("checked_at")
+    if type(checked_at) not in (int, float) or not 0 < checked_at < 5_000_000_000:
+        return jsonify({"available": False})
+    cursor = _read_antigravity_state(os.path.join(root, "cursor.json"))
+    seen = cursor.get("last_observed")
+    events = {}
+    if isinstance(seen, dict):
+        for marker in ("RU", "HTTP 403"):
+            stamp = seen.get(marker)
+            if type(stamp) in (int, float) and 0 < stamp <= checked_at:
+                events[marker] = stamp
+    latest = max(events.values(), default=0)
+    signals = [marker for marker, stamp in events.items() if stamp == latest]
+    issue = _public_ai_error(run.get("last_error"), checked_at)
+    if not issue and "HTTP 403" in signals:
+        issue = {"at": latest, "codes": ["HTTP 403"]}
+    return jsonify({"available": True, "checked_at": checked_at, "latest": latest,
+                    "signals": signals, "last_error": issue})
+
+
+def _explicit_ai_domain_matches(host, domain):
+    if not isinstance(domain, str):
+        return False
+    domain = domain.lower()
+    if domain.startswith("domain:"):
+        name = domain.removeprefix("domain:")
+        return host == name or host.endswith("." + name)
+    return host == domain.removeprefix("full:")
+
+
+def _ai_route_summary(hosts):
+    config = keenetic_load_json(f"{cfg.KEENETIC_XRAY_CONFIGS}/05_routing.json")
+    outbounds = keenetic_get_outbounds()
+    routing = config.get("routing") if isinstance(config, dict) else None
+    rules = routing.get("rules") if isinstance(routing, dict) else None
+    if not isinstance(rules, list) or outbounds is None:
+        return None, None
+    tags = {item.get("tag") for item in outbounds}
+    results = []
+    for host in hosts:
+        matches = []
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            inbounds = rule.get("inboundTag", [])
+            domains = rule.get("domain", [])
+            if inbounds and not set(inbounds).intersection(("redirect", "tproxy")):
+                continue
+            if not isinstance(domains, list) or not any(_explicit_ai_domain_matches(host, domain) for domain in domains):
+                continue
+            tag = rule.get("outboundTag")
+            matches.append({"outbound": tag, "exists": tag in tags,
+                            "scoped": bool(rule.get("source") or rule.get("sourceIP"))})
+        results.append({"host": host, "rules": matches})
+    return results, outbounds
+
+
+def _public_ai_error(issue, checked_at):
+    if not isinstance(issue, dict):
+        return None
+    when = issue.get("at")
+    if type(when) not in (int, float) or not 0 < when <= checked_at:
+        return None
+    return {"at": when, "codes": validated_error_codes(issue.get("codes"))}
+
+
+AI_ACCESS_SIGNAL_TYPES = ("region", "forbidden", "auth", "limit", "network", "server")
+
+
+@app.get("/api/xkeen/ai-access-monitor")
+@requires_auth
+def api_xkeen_ai_access_monitor():
+    local = os.environ.get("LOCALAPPDATA")
+    root = getattr(cfg, "AI_ACCESS_WATCH_STATE_DIR", "") or (os.path.join(local, "AIAccessWatch") if local else "")
+    if not root:
+        return jsonify({"available": False})
+    state = _read_antigravity_state(os.path.join(root, "last-run.json"))
+    checked_at = state.get("checked_at")
+    providers = state.get("providers")
+    if type(checked_at) not in (int, float) or not 0 < checked_at < 5_000_000_000 or not isinstance(providers, dict):
+        return jsonify({"available": False})
+    result = {}
+    for provider in ("claude", "openai"):
+        entry = providers.get(provider)
+        if not isinstance(entry, dict):
+            continue
+        observed = entry.get("observed")
+        signals = {}
+        if isinstance(observed, dict):
+            for kind in AI_ACCESS_SIGNAL_TYPES:
+                stamp = observed.get(kind)
+                if type(stamp) in (int, float) and 0 < stamp <= checked_at:
+                    signals[kind] = stamp
+        sources = entry.get("sources")
+        errors = entry.get("errors")
+        result[provider] = {
+            "sources": sources if type(sources) is int and 0 <= sources <= 96 else 0,
+            "errors": errors if type(errors) is int and 0 <= errors <= 96 else 0,
+            "observed": signals,
+            "last_error": _public_ai_error(entry.get("last_error"), checked_at),
+        }
+    return jsonify({"available": True, "checked_at": checked_at, "providers": result})
+
+
+_AI_TLS_REPORT_LOCK = _threading.Lock()
+_AI_TLS_REPORT_LIMIT = 16384
+
+
+@app.get("/api/xkeen/ai-tls-probe.py")
+@requires_auth
+def api_xkeen_download_tls_probe():
+    return send_from_directory(os.path.dirname(os.path.abspath(__file__)), "ai_tls_probe.py", as_attachment=True)
+
+
+@app.route("/api/xkeen/ai-tls-report/<provider>", methods=["GET", "POST"])
+@requires_auth
+def api_xkeen_ai_tls_report(provider):
+    if provider not in AI_PROVIDERS:
+        return jsonify({"ok": False}), 404
+    path = os.path.join(_app_base_dir(), "backups", "ai-tls-reports.json")
+    with _AI_TLS_REPORT_LOCK:
+        stored = _read_antigravity_state(path)
+        try:
+            previous = validate_tls_report(stored.get(provider), provider)
+        except ValueError:
+            previous = None
+        if request.method == "GET":
+            return jsonify({"ok": True, "report": previous})
+        raw = request.stream.read(_AI_TLS_REPORT_LIMIT + 1)
+        if len(raw) > _AI_TLS_REPORT_LIMIT:
+            return jsonify({"ok": False, "error": "Отчет превышает 16 КБ."}), 413
+        try:
+            report = validate_tls_report(json.loads(raw), provider)
+        except (ValueError, UnicodeError, RecursionError):
+            return jsonify({"ok": False, "error": "Нужен TLS-отчет для выбранного сервиса."}), 400
+        if previous and report["measured_at"] < previous["measured_at"]:
+            return jsonify({"ok": False, "error": "В панели уже есть более свежий замер."}), 409
+        stored[provider] = report
+        temporary = None
+        try:
+            directory = os.path.dirname(path)
+            os.makedirs(directory, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as stream:
+                temporary = stream.name
+                json.dump(stored, stream, ensure_ascii=False)
+            os.replace(temporary, path)
+        except OSError:
+            return jsonify({"ok": False, "error": "Не удалось сохранить TLS-отчет."}), 503
+        finally:
+            if temporary and os.path.exists(temporary):
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+        return jsonify({"ok": True, "report": report})
+
+
+@app.get("/api/xkeen/ai-region-status")
+@requires_auth
+def api_xkeen_ai_region_status():
+    state_path = os.path.join(_app_base_dir(), "backups", "ai-region-status.json")
+    try:
+        return jsonify({"ok": True, "providers": ai_region_status(state_path)})
+    except OSError:
+        return jsonify({"ok": False}), 503
+
+
+@app.get("/api/xkeen/ai-route-check/<provider>")
+@requires_auth
+def api_xkeen_ai_route_check(provider):
+    source = AI_PROVIDERS.get(provider)
+    if source is None:
+        return jsonify({"ok": False}), 404
+    results, _ = _ai_route_summary(source["hosts"])
+    if results is None:
+        return jsonify({"ok": False}), 503
+    return jsonify({"ok": True, "domains": results})
+
+
+@app.route("/api/xkeen/antigravity-diagnostics")
+@requires_auth
+def api_xkeen_antigravity_diagnostics():
+    """List explicit API domain rules and check whether their outbounds exist."""
+    results, outbounds = _ai_route_summary(ANTIGRAVITY_API_DOMAINS)
+    if results is None:
+        return jsonify({"ok": False}), 503
+    return jsonify({"ok": True, "domains": results, "eligible_exits": _antigravity_outbound_tags(outbounds)})
+
+
+ANTIGRAVITY_RULE_TAG = "xkeen-antigravity-ipv6"
+
+
+def _antigravity_outbound_tags(outbounds):
+    return [item["tag"] for item in outbounds or []
+            if item.get("tag") and item.get("protocol") == "vless"
+            and item.get("network") == "grpc" and item.get("security") == "tls"]
+
+
+def _antigravity_template_rule(template, address, tag):
+    """Replace only the managed Antigravity rule, before the general AI rule."""
+    _parse_routing_template(template)
+    slot = re.compile(r"(?m)^[ \t]*__AI_RULE_BLOCK__[ \t]*$")
+    owned = re.compile(r'(?m)^[ \t]*\{[^\r\n]*"ruleTag"\s*:\s*"xkeen-antigravity-ipv6"[^\r\n]*\},[ \t]*\r?\n')
+    if len(slot.findall(template)) != 1 or len(owned.findall(template)) > 1:
+        raise ValueError("Шаблон XKeen не поддерживает безопасную вставку правила.")
+    candidate = owned.sub("", template)
+    if ANTIGRAVITY_RULE_TAG in candidate:
+        raise ValueError("Не удалось однозначно определить прежнее правило Antigravity.")
+    if tag:
+        domains = ["full:" + host for host in ANTIGRAVITY_API_DOMAINS]
+        rules = _parse_routing_template(candidate)["routing"]["rules"]
+        for rule in rules:
+            if address + "/32" in rule.get("source", rule.get("sourceIP", [])) and set(domains).intersection(rule.get("domain", [])):
+                raise ValueError("Для этого устройства есть отдельное правило Antigravity вне панели.")
+        rule = {"type": "field", "ruleTag": ANTIGRAVITY_RULE_TAG,
+                "inboundTag": ["redirect", "tproxy"], "source": [address + "/32"],
+                "network": "tcp", "port": "443", "domain": domains, "outboundTag": tag}
+        candidate = slot.sub(lambda match: "      " + json.dumps(rule, ensure_ascii=False) + ",\n" + match.group(0), candidate)
+    _parse_routing_template(candidate)
+    return candidate
+
+
+@app.post("/api/xkeen/antigravity-rule")
+@requires_auth
+def api_xkeen_antigravity_rule():
+    """Stage an explicit per-PC change and use the standard guarded watchdog apply."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or payload.get("action") not in ("save", "remove"):
+        return jsonify({"ok": False, "error": "Необходимо выбрать действие для правила."}), 400
+    tag = payload.get("exit") if payload["action"] == "save" else None
+    address = _client_service_address(payload.get("address"))
+    if payload["action"] == "save" and (not address or not isinstance(tag, str) or not tag):
+        return jsonify({"ok": False, "error": "Нужны IPv4 компьютера и отдельный выход."}), 400
+    if not _apply_paths_supported():
+        return jsonify({"ok": False, "error": "У установки нестандартные пути XKeen."}), 409
+    operation = keenetic_apply_begin()
+    if not operation.get("ok"):
+        return jsonify({"ok": False, "error": operation.get("reason") or "Сторож не готов к применению."}), 409
+    current = keenetic_read_file(TEMPLATE_REMOTE_PATH)
+    if not current:
+        return jsonify({"ok": False, "error": "Не удалось прочитать шаблон маршрутов."}), 503
+    if tag and tag not in _antigravity_outbound_tags(keenetic_get_outbounds()):
+        return jsonify({"ok": False, "error": "Выход VLESS/gRPC с TLS недоступен."}), 409
+    try:
+        candidate = _antigravity_template_rule(current, address, tag)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    if candidate == current:
+        return jsonify({"ok": True, "restart": "0"})
+    run_id = operation["run_id"]
+    result = keenetic_ssh(f"cat > {TEMPLATE_REMOTE_PATH}.applynew.{run_id}", stdin_data=candidate, timeout=10)
+    if not result.get("ok"):
+        keenetic_unstage(run_id)
+        return jsonify({"ok": False, "error": "Не удалось подготовить правило."}), 503
+    outcome = keenetic_apply_staged(run_id, operation["fingerprint"])
+    return jsonify({"ok": outcome["ok"], "pending": outcome["pending"],
+                    "restart": outcome["restart"], "error": outcome["stderr"]})
 
 @app.route("/api/xkeen/state")
 @requires_auth
@@ -9230,14 +9532,14 @@ def _bootstrap_find(filename):
 
 # Дефолтный watchdog.config для bootstrap — без личных данных (TG-токен, чужие tag'и).
 # Юзер должен выставить PRIMARY/FAILOVER/AI/YT_TAG через UI после развёртывания.
-DEFAULT_WATCHDOG_CONFIG = '''# /opt/etc/xray/watchdog.config — управляется дашбордом xray-dashboard
+DEFAULT_WATCHDOG_CONFIG = f'''# /opt/etc/xray/watchdog.config — управляется дашбордом xray-dashboard
 # Создан bootstrap-кнопкой. Заполни PRIMARY/FAILOVER/AI/YT_TAG через UI панели.
 PRIMARY_TAG=""
 FAILOVER_TAGS=""
 AI_TAG=""
 # гео-сервисы (country.is ipinfo.io ip-api.com) идут через AI-канал: по ним watchdog проверяет,
 # из какой страны виден AI-выход (сквозная AI-проба)
-AI_DOMAINS="country.is ipinfo.io ip-api.com anthropic.com chatgpt.com claude.ai claudeusercontent.com featureassets.org featuregates.org oaistatic.com oaiusercontent.com openai.com sora.com statsig.com"
+AI_DOMAINS="{' '.join(AI_STARTER_DOMAINS)}"
 # v2fly-категории для AI-канала (пусто = только домены выше)
 AI_EXT_CATEGORIES=""
 # IP-диапазоны AI-провайдеров — соединения по чистому IP мимо доменных правил (Anthropic)
@@ -9596,7 +9898,7 @@ def _bootstrap_collect_state():
         always_overwrite=False)
 
     add("watchdog_config",
-        "Конфиг watchdog (PRIMARY/FAILOVER/AI/YT_TAG, домены, threshold'ы)",
+        "Конфиг watchdog со стартовыми пресетами Codex, Claude и Antigravity",
         "/opt/etc/xray/watchdog.config",
         DEFAULT_WATCHDOG_CONFIG,
         "inline",
@@ -13059,6 +13361,12 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 
 <style>
   .topbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;padding:6px 0 9px;border-bottom:1px solid #e8e8e8;margin-bottom:8px;position:sticky;top:0;z-index:50;background:#f5f5f0;box-shadow:0 3px 6px -3px rgba(0,0,0,0.10);}
+
+  .ai-evidence-grid { display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:8px;margin:12px 0; }
+  .ai-evidence-grid > div { padding:8px 10px;border:1px solid #d5dfe6;border-radius:4px;background:#f8fafc;min-width:0; }
+  .ai-evidence-grid dt { font-weight:600;margin-bottom:4px; }
+  .ai-evidence-grid dd { margin:0;overflow-wrap:anywhere;line-height:1.4; }
+  #ai-tls-details { margin-bottom:12px; }
   .topbar h1{font-size:1.3em;margin:0;font-weight:700;line-height:1.2;letter-spacing:-0.01em;}
   .topbar h1 .tb-host{font-size:0.6em;font-weight:500;color:#8a8f98;letter-spacing:0;cursor:help;}
   .topbar-actions{margin-left:auto;display:flex;align-items:center;flex-wrap:wrap;gap:6px 9px;font-size:0.9em;}
@@ -13294,13 +13602,88 @@ XKEEN_TEMPLATE = r"""<!doctype html>
         <h3 class="domain-section-header">🤖 Список AI-доменов <span class="subsec-hint">(через outbound выше)</span></h3>
         <div class="domain-section-body">
           <p class="subtitle">
-            Через пробел или с новой строки. Поддомены подхватываются автоматически (<code>domain:claude.ai</code> покрывает <code>console.anthropic.com</code>).
+            Через пробел или с новой строки. Поддомены подхватываются автоматически (<code>domain:anthropic.com</code> покрывает <code>console.anthropic.com</code>).
           </p>
           <div style="margin-bottom: 8px;">
-            <strong style="font-size: 0.85em; color: #555;">Готовые пресеты:</strong><br>
+            <strong style="font-size: 0.85em; color: #555;">Готовые пресеты:</strong>
+          <p class="subtitle" id="ai-starter-presets-note">
+            При первичной настройке добавляются Codex / ChatGPT, Claude и Antigravity. Для маршрутизации нужен выбранный AI-выход.
+          </p>
+          <details id="ai-access-diagnostics" style="margin: 8px 0;">
+            <summary><strong data-search-keywords="Antigravity Claude Anthropic ChatGPT Codex OpenAI регион RU 403 429 поддерживаемые страны">Доступ и маршруты AI</strong>
+              <small id="ai-region-notice" aria-live="polite"></small></summary>
+            <div class="form-row">
+              <label for="ai-access-provider">Сервис</label>
+              <select id="ai-access-provider">
+                <option value="openai">ChatGPT / Codex</option>
+                <option value="antigravity">Google Antigravity</option>
+                <option value="claude">Claude / Anthropic</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="ai-access-symptom">Что видно при обращении</label>
+              <select id="ai-access-symptom">
+                <option value="auto">По данным панели</option>
+                <option value="region">Сервис явно указал регион</option>
+                <option value="forbidden">HTTP 403 · отказ в доступе</option>
+                <option value="auth">HTTP 401 · вход или ключ API</option>
+                <option value="limit">HTTP 429 · лимит</option>
+                <option value="network">Тайм-аут, DNS или TLS</option>
+                <option value="server">HTTP 5xx · ошибка сервиса</option>
+              </select>
+            </div>
+            <dl class="ai-evidence-grid" aria-label="Последние данные выбранного сервиса">
+              <div><dt>Код отказа</dt><dd id="ai-evidence-error">Нет записи</dd></div>
+              <div><dt>Сверка списка регионов</dt><dd id="ai-evidence-regions">Нет сверки</dd></div>
+              <div><dt>Последний TLS с устройства</dt><dd id="ai-evidence-tls">Нет отчета</dd></div>
+            </dl>
+            <details id="ai-tls-details">
+              <summary>TLS-замер с устройства</summary>
+              <p>Скрипт на проверяемом компьютере выполняет TLS-рукопожатие с API и создает JSON-отчет. По умолчанию выбран Codex. Семейство IP в деталях относится к соединению с API.</p>
+              <p><a id="ai-tls-download" href="/api/xkeen/ai-tls-probe.py">Скачать скрипт замера</a></p>
+              <code id="ai-tls-command">python ai_tls_probe.py --provider openai</code>
+              <p><label for="ai-tls-import">Загрузить JSON-отчет с устройства</label>
+                <input type="file" id="ai-tls-import" accept=".json,application/json"></p>
+              <p id="ai-tls-status" aria-live="polite"></p>
+              <ul id="ai-tls-targets"></ul>
+            </details>
+            <p id="ai-access-monitor-status" aria-live="polite" hidden></p>
+            <p id="ai-access-advice" aria-live="polite"></p>
+            <p id="ai-region-result" aria-live="polite">Проверяется публичный список регионов…</p>
+            <p id="ai-access-links"></p>
+            <p>
+              <button type="button" class="btn btn-sm" onclick="checkAiAccessRoutes()">Проверить правила выбранного сервиса</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="ai-access-configure" onclick="openAiAccessSettings()">Открыть правило Antigravity</button>
+            </p>
+            <div id="ai-access-route-result" aria-live="polite"></div>
+            <small>Проверка правил читает конфигурацию XKeen. Фактический маршрут подтверждается отдельным замером с устройства.</small>
+          </details>
+          <details id="antigravity-monitor" style="margin: 8px 0;">
+            <summary><strong>Google Antigravity и Gemini — ошибки RU / HTTP 403</strong></summary>
+            <p class="text-muted">Локальный монитор читает журнал на компьютере с Antigravity. При свежей ошибке панель проверяет правила маршрутизации.</p>
+            <p id="antigravity-monitor-status" aria-live="polite">Проверяю наличие локального монитора…</p>
+            <button type="button" class="btn btn-sm" data-search-keywords="Antigravity диагностика RU 403 AICode проверить маршрут" onclick="checkAntigravityRoutes()">Проверить правила Antigravity</button>
+            <div id="antigravity-route-status" aria-live="polite" style="margin-top: 6px;"></div>
+            <h4>Выделенный IPv6-выход Antigravity</h4>
+            <p>Указать профиль, созданный для трех API. Настройка относится к одному компьютеру и сохраняет общий AI-канал.</p>
+            <label for="antigravity-client-address">IPv4 компьютера</label>
+            <input id="antigravity-client-address" type="text" inputmode="decimal" placeholder="Например, 192.168.1.20">
+            <label for="antigravity-exit">Выход gRPC с TLS</label>
+            <select id="antigravity-exit"><option value="">Сначала проверить правила</option></select>
+            <p>
+              <button type="button" class="btn btn-sm" onclick="saveAntigravityRule('save')">Применить правило Antigravity</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="saveAntigravityRule('remove')">Снять отдельное правило</button>
+            </p>
+            <p id="antigravity-apply-status" aria-live="polite"></p>
+            <h4>Отдельный аккаунт Google</h4>
+            <p>Открыть регистрацию в отдельном профиле браузера. Данные и подтверждение вводятся на сайте Google. Проверить доступность можно в официальной справке Antigravity.</p>
+            <p><a href="https://accounts.google.com/signup" target="_blank" rel="noopener noreferrer">Создать аккаунт Google</a>
+              · <a href="https://antigravity.google/docs/faq/#what-is-google-antigravitys-geographical-availability" target="_blank" rel="noopener noreferrer">Доступность по странам</a></p>
+          </details>
+            <button type="button" class="btn btn-sm" style="margin: 2px;" onclick="addPreset('openai')">🟢 Codex / ChatGPT</button>
             <button type="button" class="btn btn-sm" style="margin: 2px;" onclick="addPreset('claude')">🟣 Claude</button>
-            <button type="button" class="btn btn-sm" style="margin: 2px;" onclick="addPreset('openai')">🟢 ChatGPT</button>
             <button type="button" class="btn btn-sm" style="margin: 2px;" onclick="addPreset('gemini')">🔵 Gemini</button>
+            <button type="button" class="btn btn-sm" style="margin: 2px;" data-search-keywords="Google Antigravity Gemini пресет домены AICode" onclick="addPreset('antigravity')">Antigravity</button>
             <button type="button" class="btn btn-sm" style="margin: 2px;" onclick="addPreset('copilot')">🟦 Copilot</button>
             <button type="button" class="btn btn-sm" style="margin: 2px;" onclick="addPreset('perplexity')">🟠 Perplexity</button>
             <button type="button" class="btn btn-sm" style="margin: 2px;" onclick="addPreset('mistral')">⚫ Mistral</button>
@@ -13325,7 +13708,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
             <div style="margin-top: 8px; padding-top: 6px; border-top: 1px solid #ddd;">
               <button type="button" class="btn btn-sm" style="margin: 2px; background:#4a4; color:#fff;" onclick="addAllAIPresets()">📥 Добавить ВСЕ AI</button>
               <button type="button" class="btn btn-sm btn-secondary" style="margin: 2px;" onclick="clearAIDomains()">🗑 Очистить</button>
-              <button type="button" class="btn btn-sm btn-secondary" style="margin: 2px;" onclick="resetAIDefaults()">↩ Сброс к дефолту (Claude + ChatGPT)</button>
+              <button type="button" class="btn btn-sm btn-secondary" style="margin: 2px;" onclick="resetAIDefaults()">↩ Восстановить стартовый набор</button>
             </div>
           </div>
           <textarea id="ai-domains" style="width: 100%; min-height: 100px; font-family: Consolas, monospace; font-size: 13px; padding: 8px; border: 1px solid #ccc; border-radius: 4px;">{% for d in targets.ai_domains %}{{ d }}
@@ -16073,6 +16456,7 @@ Use this token to access the HTTP API:
 
       <h4>🤖 Список AI-доменов (зелёная карточка)</h4>
       <p>Домены AI-сервисов которые должны идти через AI-sticky outbound. Готовые пресеты-кнопки (🟣 Claude, 🟢 ChatGPT, 🔵 Gemini, …) добавляют известные домены сразу.</p>
+      <p>Кнопка «Antigravity» добавляет три адреса API Google Antigravity и Gemini. Список сохраняется обычной кнопкой AI-доменов. В блоке «Google Antigravity и Gemini» можно прочитать текущее правило для каждого адреса и открыть официальную регистрацию Google. Для подтверждения IPv6 нужен отдельный TLS-замер. Доступность Antigravity и моделей определяется Google.</p>
 
       <h4>📺 Список YouTube-доменов (красная карточка)</h4>
       <p>Домены YouTube/Google-видео (и подобных, которым хорош RU-выход) — идут через YouTube-sticky. <em>(Instagram/Telegram/Twitter/Discord теперь в отдельном канале «Зарубежные сервисы» — см. ниже.)</em></p>
@@ -19780,10 +20164,407 @@ async function removeFromFailoverChain(tag) {
 }
 
 // AI domain presets — наборы доменов для популярных AI-сервисов.
+const aiAccessNames = {antigravity: 'Antigravity', claude: 'Claude', openai: 'ChatGPT / Codex'};
+const aiAccessLinks = {
+  antigravity: ['https://antigravity.google/docs/faq/#what-is-google-antigravitys-geographical-availability', ''],
+  claude: ['https://www.anthropic.com/legal/supported-regions', 'https://status.claude.com/'],
+  openai: ['https://help.openai.com/en/articles/7947663-chatgpt-and-openai-api-supported-countries-and-territories', 'https://status.openai.com/'],
+};
+const aiAccessAdvice = {
+  auto: 'Сверить правило выбранного сервиса. При отказе выбрать наблюдаемый симптом.',
+  forbidden: 'Сверить точный текст отказа, статус сервиса и права аккаунта. Код HTTP 403 встречается и при других ограничениях доступа.',
+  auth: 'Проверить срок действия входа и права аккаунта. Для API проверить разрешения ключа локально.',
+  limit: 'Проверить квоту, лимит запросов и время повтора в интерфейсе сервиса.',
+  network: 'Проверить DNS, TLS и назначенный выход на устройстве, где возникла ошибка.',
+  server: 'Сверить сообщение со статусом сервиса и дождаться восстановления, если подтвержден инцидент.',
+};
+let aiRegionResults = {};
+let aiRegionLoading = false;
+let aiRegionFailed = false;
+let aiAntigravitySignal = '';
+let aiAccessMonitor = null;
+let aiRouteCheckSequence = 0;
+
+function renderAiAccessMonitor(provider) {
+  const box = document.getElementById('ai-access-monitor-status');
+  box.hidden = provider === 'antigravity';
+  if (box.hidden) return '';
+  const providerState = aiAccessMonitor?.providers?.[provider];
+  const now = Date.now() / 1000;
+  if (!aiAccessMonitor?.available || !providerState) {
+    box.textContent = 'Состояние локального монитора для этого сервиса недоступно.';
+    return '';
+  }
+  if (now - aiAccessMonitor.checked_at > 180) {
+    box.textContent = 'Локальный журнал проверялся более трех минут назад.';
+    return '';
+  }
+  const labels = {
+    region: 'явный региональный отказ', forbidden: 'отказ в доступе', auth: 'ошибка входа',
+    limit: 'лимит', network: 'сетевая ошибка', server: 'сбой сервиса',
+  };
+  const observations = Object.entries(providerState.observed);
+  const recent = observations.filter(([, stamp]) => now - stamp <= 180);
+  const preferred = recent.find(([kind]) => kind === 'region')
+    || recent.sort((left, right) => right[1] - left[1])[0];
+  const last = preferred || observations.sort((left, right) => right[1] - left[1])[0];
+  if (!providerState.sources) {
+    box.textContent = providerState.errors ? 'Не удалось прочитать локальный журнал.' : 'Свежие файлы журнала клиента пока не появились.';
+  } else if (last) {
+    box.textContent = 'Последний сигнал ' + labels[last[0]] + ' · ' + new Date(last[1] * 1000).toLocaleString('ru-RU');
+  } else {
+    box.textContent = 'Локальные журналы проверяются. Новых ошибок пока нет.';
+  }
+  return preferred?.[0] || '';
+}
+
+async function refreshAiAccessMonitor() {
+  try {
+    const response = await fetch('/api/xkeen/ai-access-monitor');
+    aiAccessMonitor = response.ok ? await response.json() : null;
+  } catch {
+    aiAccessMonitor = null;
+  }
+  renderAiAccessAdvice();
+}
+
+const aiTlsReports = {};
+const aiTlsMessages = {
+  ok: 'TLS подтвержден', dns: 'ошибка DNS', timeout: 'тайм-аут', certificate: 'ошибка сертификата',
+  tls: 'ошибка TLS', tcp: 'ошибка подключения',
+};
+let aiAntigravityMonitor = null;
+
+function aiEvidenceDate(stamp) {
+  return new Date(stamp * 1000).toLocaleString('ru-RU', {timeZone: 'Europe/Moscow'}) + ' МСК';
+}
+
+function renderAiEvidence(provider, regions) {
+  const ag = provider === 'antigravity';
+  const monitor = ag ? aiAntigravityMonitor : aiAccessMonitor?.providers?.[provider];
+  const issue = monitor?.last_error;
+  const hasCodes = Array.isArray(issue?.codes) && issue.codes.length;
+  const legacyAt = !ag && monitor?.observed ? Math.max(0, ...Object.values(monitor.observed)) : 0;
+  document.getElementById('ai-evidence-error').textContent = issue?.at
+    ? (hasCodes ? issue.codes.join(' · ') : 'Код не записан') + ' · ' + aiEvidenceDate(issue.at)
+    : ag && monitor?.latest && monitor.signals?.includes('RU')
+      ? 'RU · сигнал журнала · ' + aiEvidenceDate(monitor.latest)
+      : legacyAt ? 'Код не записан · ' + aiEvidenceDate(legacyAt) : 'Нет записи';
+  document.getElementById('ai-evidence-regions').textContent = regions?.checked_at
+    ? aiEvidenceDate(regions.checked_at) + (!regions.available || aiRegionFailed ? ' · последняя успешная' : '')
+    : 'Нет успешной сверки';
+  const report = aiTlsReports[provider];
+  const targets = document.getElementById('ai-tls-targets');
+  targets.replaceChildren();
+  document.getElementById('ai-tls-command').textContent = 'python ai_tls_probe.py --provider ' + provider;
+  const summary = document.getElementById('ai-evidence-tls');
+  if (!report) {
+    summary.textContent = 'Нет отчета';
+    return;
+  }
+  const succeeded = report.targets.filter(row => row.result === 'ok').length;
+  summary.textContent = report.device + ' · ' + succeeded + '/' + report.targets.length
+    + ' TLS · ' + aiEvidenceDate(report.measured_at);
+  for (const row of report.targets) {
+    const item = document.createElement('li');
+    item.textContent = row.host + ' · ' + (row.result === 'ok'
+      ? row.tls + ' · ' + row.family + ' · ' + row.elapsed_ms + ' мс' : aiTlsMessages[row.result]);
+    targets.append(item);
+  }
+}
+
+async function loadAiTlsReport() {
+  const provider = document.getElementById('ai-access-provider').value;
+  const box = document.getElementById('ai-tls-status');
+  box.textContent = '';
+  try {
+    const response = await fetch('/api/xkeen/ai-tls-report/' + encodeURIComponent(provider));
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error('Report unavailable');
+    const before = aiTlsReports[provider];
+    if (!before || (data.report && data.report.measured_at >= before.measured_at)) {
+      aiTlsReports[provider] = data.report;
+    }
+  } catch {
+    if (provider === document.getElementById('ai-access-provider').value) {
+      box.textContent = 'Не удалось прочитать сохраненный TLS-отчет.';
+    }
+  }
+  renderAiAccessAdvice();
+}
+
+async function importAiTlsReport(event) {
+  const input = event.target;
+  const file = input.files[0];
+  if (!file) return;
+  const provider = document.getElementById('ai-access-provider').value;
+  const box = document.getElementById('ai-tls-status');
+  input.disabled = true;
+  try {
+    if (file.size > 16384) {
+      box.textContent = 'Отчет превышает 16 КБ.';
+      return;
+    }
+    const response = await fetch('/api/xkeen/ai-tls-report/' + encodeURIComponent(provider), {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: await file.text(),
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) {
+      box.textContent = data.error || 'TLS-отчет не сохранен.';
+      return;
+    }
+    aiTlsReports[provider] = data.report;
+    if (provider === document.getElementById('ai-access-provider').value) box.textContent = 'TLS-отчет сохранен.';
+    renderAiAccessAdvice();
+  } catch {
+    box.textContent = 'Не удалось загрузить TLS-отчет.';
+  } finally {
+    input.disabled = false;
+    input.value = '';
+  }
+}
+
+function renderAiAccessAdvice() {
+  const panel = document.getElementById('ai-access-diagnostics');
+  if (!panel) return;
+  const provider = document.getElementById('ai-access-provider').value;
+  const selection = document.getElementById('ai-access-symptom').value;
+  const observed = provider === 'antigravity' ? aiAntigravitySignal : renderAiAccessMonitor(provider);
+  if (provider === 'antigravity') renderAiAccessMonitor(provider);
+  const signal = selection === 'auto' ? observed || 'auto' : selection;
+  const explicitRegion = provider === 'antigravity'
+    ? 'Сверить регион доступа и страну, связанную с аккаунтом Google, по официальной справке. При ошибке определения обратиться в поддержку.'
+    : 'Сверить фактическую страну доступа с официальным списком. При ошибке определения обратиться в поддержку.';
+  document.getElementById('ai-access-advice').textContent =
+    signal === 'region' ? explicitRegion : aiAccessAdvice[signal];
+  document.getElementById('ai-access-configure').textContent =
+    provider === 'antigravity' ? 'Открыть правило Antigravity' : 'Добавить пресет в черновик AI-доменов';
+
+  const links = document.getElementById('ai-access-links');
+  links.replaceChildren();
+  const [policyUrl, statusUrl] = aiAccessLinks[provider];
+  const addLink = (url, label) => {
+    const link = document.createElement('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = label;
+    if (links.childElementCount) links.append(' · ');
+    links.append(link);
+  };
+  addLink(policyUrl, 'Официальная доступность');
+  if (statusUrl) addLink(statusUrl, 'Статус сервиса');
+
+  const record = aiRegionResults[provider];
+  renderAiEvidence(provider, record);
+  const box = document.getElementById('ai-region-result');
+  const date = stamp => new Date(stamp * 1000).toLocaleString('ru-RU');
+  const recent = entry => entry?.changed_at && Date.now() / 1000 - entry.changed_at < 7 * 86400;
+  const changed = Object.entries(aiAccessNames)
+    .filter(([key]) => recent(aiRegionResults[key]))
+    .map(([, name]) => name);
+  document.getElementById('ai-region-notice').textContent =
+    changed.length ? ' · Новый список регионов у ' + changed.join(', ') : '';
+  if (recent(record)) {
+    box.textContent = 'Официальный список изменился ' + date(record.changed_at)
+      + '. Добавлено ' + record.added + ', убрано ' + record.removed
+      + '. Перед повтором сверить доступность по ссылке.'
+      + (aiRegionFailed || !record.available ? ' Последняя сверка недоступна.' : '');
+  } else if (aiRegionFailed || (record && !record.available)) {
+    box.textContent = 'Официальный список сейчас недоступен.';
+  } else if (record?.checked_at) {
+    box.textContent = '';
+  }
+}
+
+async function refreshAiRegionStatus() {
+  if (aiRegionLoading || document.visibilityState === 'hidden') return;
+  aiRegionLoading = true;
+  try {
+    const response = await fetch('/api/xkeen/ai-region-status');
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error('Public region lists unavailable');
+    aiRegionResults = data.providers;
+    aiRegionFailed = false;
+  } catch {
+    aiRegionFailed = true;
+  } finally {
+    aiRegionLoading = false;
+    renderAiAccessAdvice();
+  }
+}
+
+async function checkAiAccessRoutes() {
+  const provider = document.getElementById('ai-access-provider').value;
+  const result = document.getElementById('ai-access-route-result');
+  const sequence = ++aiRouteCheckSequence;
+  result.textContent = 'Читаются действующие правила XKeen…';
+  try {
+    const response = await fetch('/api/xkeen/ai-route-check/' + encodeURIComponent(provider));
+    const data = await response.json();
+    if (sequence !== aiRouteCheckSequence) return;
+    if (!response.ok || !data.ok) throw new Error('Router unavailable');
+    result.replaceChildren();
+    for (const entry of data.domains) {
+      const row = document.createElement('div');
+      const labels = entry.rules.map(rule => {
+        if (!rule.outbound) return 'правило без отдельного выхода';
+        if (!rule.exists) return rule.outbound + ' (выход отсутствует)';
+        return rule.outbound + (rule.scoped ? ' (для выбранных устройств)' : '');
+      });
+      row.textContent = entry.host + ' → ' + (labels.join(', ') || 'нет явного доменного правила');
+      result.append(row);
+    }
+  } catch {
+    if (sequence === aiRouteCheckSequence) result.textContent = 'Действующие правила XKeen недоступны.';
+  }
+}
+
+function openAiAccessSettings() {
+  const provider = document.getElementById('ai-access-provider').value;
+  if (provider === 'antigravity') {
+    const section = document.getElementById('antigravity-monitor');
+    section.open = true;
+    section.scrollIntoView({block: 'center', behavior: 'smooth'});
+    return;
+  }
+  addPreset(provider === 'openai' ? 'openai' : 'claude');
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const panel = document.getElementById('ai-access-diagnostics');
+  if (!panel) return;
+  document.getElementById('ai-access-provider').addEventListener('change', () => {
+    aiRouteCheckSequence++;
+    document.getElementById('ai-access-route-result').replaceChildren();
+    renderAiAccessAdvice();
+    loadAiTlsReport();
+  });
+  document.getElementById('ai-access-symptom').addEventListener('change', renderAiAccessAdvice);
+  renderAiAccessAdvice();
+  refreshAiRegionStatus();
+  setInterval(refreshAiRegionStatus, 900000);
+  refreshAiAccessMonitor();
+  setInterval(refreshAiAccessMonitor, 60000);
+  document.getElementById('ai-tls-import').addEventListener('change', importAiTlsReport);
+  loadAiTlsReport();
+  document.addEventListener('visibilitychange', refreshAiRegionStatus);
+});
+
+let lastAntigravityDiagnosticAt = 0;
+
+async function checkAntigravityRoutes() {
+  const box = document.getElementById('antigravity-route-status');
+  box.textContent = 'Читаю действующий конфиг XKeen…';
+  try {
+    const response = await fetch('/api/xkeen/antigravity-diagnostics');
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error('router unavailable');
+    box.replaceChildren();
+    for (const entry of data.domains) {
+      const row = document.createElement('div');
+      const labels = entry.rules.map(rule => {
+        if (!rule.outbound) return 'правило без отдельного выхода';
+        if (!rule.exists) return rule.outbound + ' (выход отсутствует)';
+        return rule.outbound + (rule.scoped ? ' (для выбранных устройств)' : '');
+      });
+      row.textContent = entry.host + ' → ' + (labels.join(', ') || 'нет явного доменного правила');
+      box.append(row);
+    }
+
+    const exits = document.getElementById('antigravity-exit');
+    if (exits) {
+      const current = exits.value;
+      exits.replaceChildren(new Option('Выбрать профиль', ''));
+      for (const tag of data.eligible_exits || []) exits.add(new Option(tag, tag));
+      if ((data.eligible_exits || []).includes(current)) exits.value = current;
+    }
+    const note = document.createElement('p');
+    note.textContent = 'Фактический IPv6-выход проверяется отдельным TLS-замером. Доступ определяет Google.';
+    box.append(note);
+  } catch {
+    box.textContent = 'Не удалось прочитать действующие правила XKeen.';
+  }
+}
+
+async function saveAntigravityRule(action) {
+  const box = document.getElementById('antigravity-apply-status');
+  const address = document.getElementById('antigravity-client-address').value.trim();
+  const exit = document.getElementById('antigravity-exit').value;
+  if (action === 'save' && (!address || !exit)) {
+    box.textContent = 'Указать IPv4 компьютера и выбрать выход.';
+    return;
+  }
+  if (!confirm('XKeen может перезапуститься. Продолжай, если текущий сеанс не зависит от него.')) return;
+  box.textContent = 'Применяю отдельное правило…';
+  try {
+    const response = await fetch('/api/xkeen/antigravity-rule', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action, address, exit})
+    });
+    const data = await response.json();
+    if (data.pending) {
+      box.textContent = 'Сторож еще применяет правило. Перед повтором проверить журнал XKeen.';
+      return;
+    }
+    if (!response.ok || !data.ok) {
+      box.textContent = data.error || 'Правило не применилось.';
+      return;
+    }
+    box.textContent = action === 'save' ? 'Отдельное правило сохранено.' : 'Отдельное правило снято.';
+    checkAntigravityRoutes();
+  } catch {
+    box.textContent = 'Ответ панели не получен. Перед повтором проверить состояние правила.';
+  }
+}
+
+async function refreshAntigravityMonitor() {
+  const box = document.getElementById('antigravity-monitor-status');
+  if (!box) return;
+  try {
+    const response = await fetch('/api/xkeen/antigravity-monitor');
+    if (!response.ok) throw new Error('status unavailable');
+    const data = await response.json();
+    aiAntigravityMonitor = data;
+    const fresh = data.available && Date.now() / 1000 - data.checked_at <= 180
+      && data.latest && Date.now() / 1000 - data.latest <= 180;
+    aiAntigravitySignal = !fresh ? '' : data.signals.includes('RU') ? 'region' : 'forbidden';
+    renderAiAccessAdvice();
+    if (!data.available) {
+      box.textContent = 'На компьютере этой панели не найден локальный монитор.';
+      return;
+    }
+    if (Date.now() / 1000 - data.checked_at > 180) {
+      box.textContent = 'Последняя проверка журнала была более трех минут назад.';
+      return;
+    }
+    if (!data.latest) {
+      box.textContent = 'Журнал проверяется. Новых ошибок RU или HTTP 403 нет.';
+      return;
+    }
+    const when = new Date(data.latest * 1000).toLocaleString('ru-RU');
+    box.textContent = 'Последняя ошибка ' + data.signals.join(' / ') + ' · ' + when;
+    if (Date.now() / 1000 - data.latest < 180 && data.latest > lastAntigravityDiagnosticAt) {
+      lastAntigravityDiagnosticAt = data.latest;
+      checkAntigravityRoutes();
+    }
+  } catch {
+    aiAntigravitySignal = '';
+    aiAntigravityMonitor = null;
+    renderAiAccessAdvice();
+    box.textContent = 'Состояние локального монитора недоступно.';
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  if (document.getElementById('antigravity-monitor-status')) {
+    refreshAntigravityMonitor();
+    setInterval(refreshAntigravityMonitor, 60000);
+  }
+});
 const AI_PRESETS = {
   // === Чат-ассистенты ===
-  claude:      ['claude.ai', 'anthropic.com', 'claudeusercontent.com', 'statsig.com', 'featureassets.org', 'featuregates.org'],
-  openai:      ['openai.com', 'chatgpt.com', 'oaiusercontent.com', 'oaistatic.com', 'sora.com'],
+  ...{{ ai_starter_presets | tojson }},
   gemini:      ['gemini.google.com', 'generativelanguage.googleapis.com', 'ai.google.dev', 'aistudio.google.com', 'bard.google.com', 'notebooklm.google.com', 'labs.google', 'deepmind.google'],
   copilot:     ['copilot.microsoft.com', 'copilot.cloud.microsoft', 'designer.microsoft.com', 'copilot.github.com'],
   perplexity:  ['perplexity.ai', 'pplx.ai', 'perplexity.com'],
@@ -19810,9 +20591,11 @@ const AI_PRESETS = {
   leonardo:    ['leonardo.ai'],
   krea:        ['krea.ai'],
 };
-// all_ai — агрегат всех AI-пресетов (extension-hook). Автоформула устойчива к добавлению
-// новых ключей (не нужно вручную перечислять при расширении AI_PRESETS).
-AI_PRESETS.all_ai = [].concat(...Object.entries(AI_PRESETS).filter(([k]) => !k.startsWith('all_')).map(([,v]) => v));
+// На существующих установках «Добавить все AI» не добавляет Antigravity автоматически.
+const AI_BULK_PRESETS = Object.fromEntries(
+  Object.entries(AI_PRESETS).filter(([key]) => key !== 'antigravity' && !key.startsWith('all_'))
+);
+AI_PRESETS.all_ai = Object.values(AI_BULK_PRESETS).flat();
 
 function getAIDomainsArray() {
   // v1.7.0: парсим через readSection — игнорирует inline-комментарии "# note"
@@ -19860,7 +20643,7 @@ function addAllPresets(sectionKey, presetDict, labelForFlash) {
   writeSection(sectionKey, sec.items);
   flash(true, `Добавлено ${totalAdded} новых из ${totalInPresets} (${labelForFlash}). Не забыть нажать «Сохранить».`, null, {noScroll: true});
 }
-function addAllAIPresets()     { addAllPresets('ai',     AI_PRESETS,     'все AI'); }
+function addAllAIPresets()     { addAllPresets('ai',     AI_BULK_PRESETS, 'все AI'); }
 function addAllYTPresets()     { addAllPresets('yt',     YT_PRESETS,     'все YT'); }
 function addAllForeignPresets() { addAllPresets('foreign', FOREIGN_PRESETS, 'все заблок. в РФ'); }
 function addAllDirectPresets() { addAllPresets('direct', DIRECT_PRESETS, 'все DIRECT'); }
@@ -19871,9 +20654,9 @@ function clearAIDomains() {
   flash(true, 'Список очищен. Нажать «Сохранить».', null, {noScroll: true});
 }
 function resetAIDefaults() {
-  if (!confirm('Сбросить список к дефолтному (только Claude + ChatGPT)?')) return;
-  setAIDomainsArray([...AI_PRESETS.claude, ...AI_PRESETS.openai].sort());
-  flash(true, 'Сброшено к дефолту. Нажать «Сохранить».', null, {noScroll: true});
+  if (!confirm('Заменить список стартовым набором Codex / ChatGPT, Claude и Antigravity?')) return;
+  setAIDomainsArray({{ ai_starter_domains | tojson }});
+  flash(true, 'Стартовый набор подготовлен. Нажать «Сохранить».', null, {noScroll: true});
 }
 // DIRECT domain presets — НАПРЯМУЮ без VPN.
 // Большинство .ru-доменов и так покрыто базовыми правилами в template (regex *.ru/*.su/*.рф

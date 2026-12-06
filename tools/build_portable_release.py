@@ -51,6 +51,7 @@ def build_portable(output, temporary, commit):
         ("icons8-favicon-64.png", "."), ("config_local.example.py", "."),
         ("portable/config.ini.template", "."), ("bootstrap", "bootstrap"),
         ("tools/update_windows.ps1", "tools"),
+        ("ai_tls_probe.py", "."),
     ]
     resources = [option for path, directory in data
                  for option in ("--add-data", f"{ROOT / path};{directory}")]
