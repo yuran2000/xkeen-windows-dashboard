@@ -1,0 +1,124 @@
+"""Edit exact per-device Antigravity routes while retaining other template text."""
+import ipaddress
+import json
+import re
+
+
+TAG = "xkeen-antigravity-ipv6"
+UNSPECIFIED = object()
+
+
+def _address(rule, domains):
+    source = rule.get("source", rule.get("sourceIP"))
+    if not isinstance(source, list) or len(source) != 1 or not isinstance(source[0], str):
+        return None
+    try:
+        network = ipaddress.IPv4Network(source[0])
+    except ValueError:
+        return None
+    address = str(network.network_address)
+    if network.prefixlen != 32:
+        return None
+    keys = {"type", "inboundTag", "network", "port", "domain", "outboundTag",
+            "source" if "source" in rule else "sourceIP"}
+    if "ruleTag" in rule:
+        keys.add("ruleTag")
+    if (set(rule) != keys or rule.get("type") != "field" or rule.get("network") != "tcp"
+            or str(rule.get("port")) != "443" or not isinstance(rule.get("outboundTag"), str)
+            or not rule["outboundTag"] or rule.get("ruleTag") not in (None, TAG, TAG + "-" + address)
+            or not isinstance(rule.get("inboundTag"), list) or not isinstance(rule.get("domain"), list)
+            or set(rule["inboundTag"]) != {"redirect", "tproxy"} or set(rule["domain"]) != set(domains)):
+        return None
+    return address
+
+
+def device_rules(rules, domains):
+    return [{"address": address, "exit": rule["outboundTag"]} for rule in rules
+            if isinstance(rule, dict) and (address := _address(rule, domains))]
+
+
+def _overlaps(rule, address, domains):
+    hosts = [host.removeprefix("full:") for host in domains]
+    relevant = False
+    for pattern in rule.get("domain", []):
+        if pattern in domains or pattern in hosts:
+            relevant = True
+        if isinstance(pattern, str) and pattern.startswith("domain:"):
+            suffix = pattern[7:]
+            relevant |= any(host == suffix or host.endswith("." + suffix) for host in hosts)
+    if not relevant:
+        return False
+    for source in rule.get("source", rule.get("sourceIP", [])):
+        try:
+            if ipaddress.IPv4Address(address) in ipaddress.ip_network(source, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def edit_rule(template, address, tag, hosts, slots, expected=UNSPECIFIED):
+    try:
+        address = str(ipaddress.IPv4Address(address))
+    except (ValueError, TypeError):
+        raise ValueError("Нужен IPv4 выбранного компьютера.") from None
+    domains = ["full:" + host for host in hosts]
+    # Mask template slots and whole-line comments without moving JSON offsets.
+    lines = template.splitlines(keepends=True)
+    masked = "".join(re.sub(r"[^\r\n]", " ", line) if line.strip() in slots
+                     or line.lstrip().startswith("//") else line for line in lines)
+    document = json.loads(masked)
+    rules = document["routing"]["rules"]
+    decoder = json.JSONDecoder()
+    arrays = []
+    for match in re.finditer(r'"rules"\s*:\s*(?=\[)', masked):
+        value, end = decoder.raw_decode(masked, match.end())
+        if value == rules:
+            arrays.append((match.end(), end))
+    if len(arrays) != 1:
+        raise ValueError("Не удалось однозначно определить список правил.")
+    start, end = arrays[0]
+    cursor = start + 1
+    target = None
+    for index, rule in enumerate(rules):
+        while masked[cursor].isspace() or masked[cursor] == ",":
+            cursor += 1
+        _, stop = decoder.raw_decode(masked, cursor)
+        if _overlaps(rule, address, domains):
+            if _address(rule, domains) != address or target is not None:
+                raise ValueError("Для этого IPv4 есть пересекающиеся правила. Изменения не применены.")
+            target = (index, cursor, stop)
+        cursor = stop
+    current = rules[target[0]]["outboundTag"] if target else ""
+    if expected is not UNSPECIFIED and current != expected:
+        raise ValueError("Правило изменилось. Требуется повторная проверка и выбор выхода.")
+    anchors = list(re.finditer(r"(?m)^[ \t]*__AI_RULE_BLOCK__[ \t]*(?=\r?$)", template))
+    anchor = anchors[0].start() if len(anchors) == 1 and start < anchors[0].start() < end else None
+    move_before_ai = tag and target and anchor is not None and target[1] > anchor
+    if (not tag and not target) or (tag == current and not move_before_ai):
+        return template
+    if move_before_ai:
+        without = edit_rule(template, address, None, hosts, slots, current)
+        return edit_rule(without, address, tag, hosts, slots, "")
+    if tag:
+        rule = {"type": "field", "ruleTag": TAG + "-" + address, "inboundTag": ["redirect", "tproxy"],
+                "source": [address + "/32"], "network": "tcp", "port": "443",
+                "domain": domains, "outboundTag": tag}
+        encoded = json.dumps(rule, ensure_ascii=False)
+    if target:
+        index, left, right = target
+        if tag:
+            return template[:left] + encoded + template[right:]
+        # Remove one separator. Preserve all surrounding comments and template slots.
+        tail = re.match(r"\s*,", masked[right:end])
+        if tail:
+            comma = right + tail.end() - 1
+            return template[:left] + template[right:comma] + template[comma+1:]
+        comma = masked.rfind(",", start, left)
+        if index and comma >= 0:
+            return template[:comma] + template[comma+1:left] + template[right:]
+        return template[:left] + template[right:]
+    if anchor is None:
+        raise ValueError("Шаблон XKeen не содержит однозначного места для правила AI.")
+    eol = "\r\n" if "\r\n" in template else "\n"
+    return template[:anchor] + "      " + encoded + "," + eol + template[anchor:]

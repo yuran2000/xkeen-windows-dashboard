@@ -227,7 +227,7 @@ import dashboard_update
 
 # ============== ВЕРСИЯ ПАНЕЛИ ==============
 # Version of the loaded source. The updater also uses it to validate the release tag.
-_VERSION_FALLBACK = "1.4.13"
+_VERSION_FALLBACK = "1.4.14"
 _DASHBOARD_SOURCE_SHA256 = ""
 _DASHBOARD_BUILD = ""
 if not getattr(sys, "frozen", False):
@@ -3549,6 +3549,8 @@ def keenetic_remove_outbound(tag):
     after = len(cfg_json["outbounds"])
     if after == before:
         return {"ok": False, "stderr": f"outbound с tag='{tag}' не найден"}
+    if error := _antigravity_outbound_conflict({tag}):
+        return {"ok": False, "stderr": error}
     if ctx.get("ok"):
         info = keenetic_apply_commit(ctx, new_outbounds=cfg_json)
         if not info.get("ok"):
@@ -3651,6 +3653,8 @@ def keenetic_remove_outbounds_bulk(tags, stage_id=None, targets=None):
             skipped[t] = "не найден"
     if not removed_actual:
         return {"ok": False, "stderr": "ни один tag не найден в 04_outbounds.json", "skipped": skipped}
+    if error := _antigravity_outbound_conflict(set(removed_actual)):
+        return {"ok": False, "stderr": error, "skipped": skipped}
     new_json = json.dumps(cfg_json, indent=4, ensure_ascii=False)
     if stage_id:
         r = keenetic_ssh(f"cat > {cfg.KEENETIC_XRAY_CONFIGS}/04_outbounds.json.applynew.{stage_id}",
@@ -4276,6 +4280,10 @@ def keenetic_add_outbound(payload, tag_override=None, overwrite=False):
     if has_dup and not overwrite:
         return {"ok": False, "stderr": f"outbound с tag '{tag}' уже есть. Поставить «Перезаписать если такой tag уже есть» или задать другой Tag."}
     if has_dup:
+        previous = next(o for o in obs if o.get("tag") == tag)
+        if _is_antigravity_exit(previous) and not _is_antigravity_exit(new_ob):
+            if error := _antigravity_outbound_conflict({tag}):
+                return {"ok": False, "stderr": error}
         obs = [o for o in obs if o.get("tag") != tag]
 
     # 5. Вставляем перед 'direct'
@@ -5307,6 +5315,7 @@ def xkeen_page():
 
 
 ANTIGRAVITY_API_DOMAINS = AI_PROVIDERS["antigravity"]["hosts"]
+import antigravity_device_rules
 
 
 def _read_antigravity_state(path):
@@ -5359,8 +5368,9 @@ def _explicit_ai_domain_matches(host, domain):
     return host == domain.removeprefix("full:")
 
 
-def _ai_route_summary(hosts):
-    config = keenetic_load_json(f"{cfg.KEENETIC_XRAY_CONFIGS}/05_routing.json")
+def _ai_route_summary(hosts, config=None, include_sources=False):
+    if config is None:
+        config = keenetic_load_json(f"{cfg.KEENETIC_XRAY_CONFIGS}/05_routing.json")
     outbounds = keenetic_get_outbounds()
     routing = config.get("routing") if isinstance(config, dict) else None
     rules = routing.get("rules") if isinstance(routing, dict) else None
@@ -5380,8 +5390,11 @@ def _ai_route_summary(hosts):
             if not isinstance(domains, list) or not any(_explicit_ai_domain_matches(host, domain) for domain in domains):
                 continue
             tag = rule.get("outboundTag")
-            matches.append({"outbound": tag, "exists": tag in tags,
-                            "scoped": bool(rule.get("source") or rule.get("sourceIP"))})
+            sources = rule.get("source") or rule.get("sourceIP") or []
+            match = {"outbound": tag, "exists": tag in tags, "scoped": bool(sources)}
+            if include_sources:
+                match["sources"] = sources
+            matches.append(match)
         results.append({"host": host, "rules": matches})
     return results, outbounds
 
@@ -5512,13 +5525,40 @@ def api_xkeen_ai_route_check(provider):
 @requires_auth
 def api_xkeen_antigravity_diagnostics():
     """List explicit API domain rules and check whether their outbounds exist."""
-    results, outbounds = _ai_route_summary(ANTIGRAVITY_API_DOMAINS)
+    config = keenetic_load_json(f"{cfg.KEENETIC_XRAY_CONFIGS}/05_routing.json")
+    if not isinstance(config, dict):
+        return jsonify({"ok": False}), 503
+    results, outbounds = _ai_route_summary(ANTIGRAVITY_API_DOMAINS, config=config, include_sources=True)
     if results is None:
         return jsonify({"ok": False}), 503
-    return jsonify({"ok": True, "domains": results, "eligible_exits": _antigravity_outbound_tags(outbounds)})
+    rules = config["routing"]["rules"]
+    devices = antigravity_device_rules.device_rules(rules, ["full:" + host for host in ANTIGRAVITY_API_DOMAINS])
+    return jsonify({"ok": True, "domains": results, "devices": devices,
+                    "eligible_exits": _antigravity_outbound_tags(outbounds)})
 
 
-ANTIGRAVITY_RULE_TAG = "xkeen-antigravity-ipv6"
+def _is_antigravity_exit(outbound):
+    stream = outbound.get("streamSettings") or {}
+    return (outbound.get("protocol") == "vless" and stream.get("network") == "grpc"
+            and stream.get("security") == "tls")
+
+
+def _antigravity_outbound_conflict(affected_tags):
+    if not affected_tags:
+        return None
+    raw = keenetic_read_file(TEMPLATE_REMOTE_PATH)
+    try:
+        if not raw:
+            raise ValueError("Шаблон недоступен")
+        rules = _parse_routing_template(raw)["routing"]["rules"]
+    except (ValueError, KeyError, TypeError):
+        return "Не удалось проверить назначения Antigravity. Изменение выходов отменено."
+    devices = antigravity_device_rules.device_rules(rules, ["full:" + host for host in ANTIGRAVITY_API_DOMAINS])
+    conflicts = sorted({f'{d["address"]} → {d["exit"]}' for d in devices if d["exit"] in affected_tags})
+    if conflicts:
+        return ("Выход используется в отдельном правиле Antigravity: " + ", ".join(conflicts)
+                + ". Сначала нужно сменить или снять назначение в «Каналы → AI».")
+    return None
 
 
 def _antigravity_outbound_tags(outbounds):
@@ -5527,26 +5567,9 @@ def _antigravity_outbound_tags(outbounds):
             and item.get("network") == "grpc" and item.get("security") == "tls"]
 
 
-def _antigravity_template_rule(template, address, tag):
-    """Replace only the managed Antigravity rule, before the general AI rule."""
-    _parse_routing_template(template)
-    slot = re.compile(r"(?m)^[ \t]*__AI_RULE_BLOCK__[ \t]*$")
-    owned = re.compile(r'(?m)^[ \t]*\{[^\r\n]*"ruleTag"\s*:\s*"xkeen-antigravity-ipv6"[^\r\n]*\},[ \t]*\r?\n')
-    if len(slot.findall(template)) != 1 or len(owned.findall(template)) > 1:
-        raise ValueError("Шаблон XKeen не поддерживает безопасную вставку правила.")
-    candidate = owned.sub("", template)
-    if ANTIGRAVITY_RULE_TAG in candidate:
-        raise ValueError("Не удалось однозначно определить прежнее правило Antigravity.")
-    if tag:
-        domains = ["full:" + host for host in ANTIGRAVITY_API_DOMAINS]
-        rules = _parse_routing_template(candidate)["routing"]["rules"]
-        for rule in rules:
-            if address + "/32" in rule.get("source", rule.get("sourceIP", [])) and set(domains).intersection(rule.get("domain", [])):
-                raise ValueError("Для этого устройства есть отдельное правило Antigravity вне панели.")
-        rule = {"type": "field", "ruleTag": ANTIGRAVITY_RULE_TAG,
-                "inboundTag": ["redirect", "tproxy"], "source": [address + "/32"],
-                "network": "tcp", "port": "443", "domain": domains, "outboundTag": tag}
-        candidate = slot.sub(lambda match: "      " + json.dumps(rule, ensure_ascii=False) + ",\n" + match.group(0), candidate)
+def _antigravity_template_rule(template, address, tag, expected=antigravity_device_rules.UNSPECIFIED):
+    candidate = antigravity_device_rules.edit_rule(template, address, tag, ANTIGRAVITY_API_DOMAINS,
+                                                   _ROUTING_TEMPLATE_SLOTS, expected)
     _parse_routing_template(candidate)
     return candidate
 
@@ -5560,7 +5583,7 @@ def api_xkeen_antigravity_rule():
         return jsonify({"ok": False, "error": "Необходимо выбрать действие для правила."}), 400
     tag = payload.get("exit") if payload["action"] == "save" else None
     address = _client_service_address(payload.get("address"))
-    if payload["action"] == "save" and (not address or not isinstance(tag, str) or not tag):
+    if not address or (payload["action"] == "save" and (not isinstance(tag, str) or not tag)):
         return jsonify({"ok": False, "error": "Нужны IPv4 компьютера и отдельный выход."}), 400
     if not _apply_paths_supported():
         return jsonify({"ok": False, "error": "У установки нестандартные пути XKeen."}), 409
@@ -5573,7 +5596,8 @@ def api_xkeen_antigravity_rule():
     if tag and tag not in _antigravity_outbound_tags(keenetic_get_outbounds()):
         return jsonify({"ok": False, "error": "Выход VLESS/gRPC с TLS недоступен."}), 409
     try:
-        candidate = _antigravity_template_rule(current, address, tag)
+        candidate = _antigravity_template_rule(current, address, tag,
+                                               payload.get("expected_exit", antigravity_device_rules.UNSPECIFIED))
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 409
     if candidate == current:
@@ -6831,10 +6855,11 @@ def api_xkeen_subscription_sync():
                 ),
             })
 
+    previous_ai_exits = {ob.get("tag") for ob in outbounds if _is_antigravity_exit(ob)}
     # 1. UPDATE: совпадающие по tag — обновить
     for ob in outbounds:
         tag = ob.get("tag")
-        if not tag or tag not in parsed_by_tag:
+        if add_tags_filter or not tag or tag not in parsed_by_tag:
             continue
         new_ob = _build_vless_outbound_dict(parsed_by_tag[tag], tag)
         # Заменяем in-place поля
@@ -6886,6 +6911,11 @@ def api_xkeen_subscription_sync():
 
     if not (updated_tags or added_tags or removed_tags):
         return jsonify({"ok": False, "stderr": "Изменений нет."})
+
+    incompatible = {o["tag"] for o in outbounds if o.get("tag") in previous_ai_exits and o.get("tag") in updated_tags
+                    and not _is_antigravity_exit(o)}
+    if error := _antigravity_outbound_conflict(set(removed_tags) | incompatible):
+        return jsonify({"ok": False, "stderr": error})
 
     apply_info = None
     if ctx.get("ok"):
@@ -12974,6 +13004,14 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   /* Collapsible-секции (по клику на h2 открывается/закрывается).
      Оборачиваем h2+.card в <details><summary><h2></h2></summary><div class="card"></div></details>.
      Браузеры поддерживают h2 внутри summary (не строго по spec, но работает). */
+  .xk-start > p { max-width: 760px; line-height: 1.55; }
+  .xk-start-status { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; background: #edf5fd; border-left: 3px solid #3476a5; padding: 9px 12px; }
+  .xk-start-steps { max-width: 780px; padding-left: 26px; }
+  .xk-start-steps li { padding: 10px 0 12px 4px; border-bottom: 1px solid #dfe6ee; }
+  .xk-start-steps li > a { display: inline-block; font-size: 1.06em; font-weight: 700; }
+  .xk-start-steps li > span { display: block; margin-top: 5px; line-height: 1.5; }
+  .xk-start .xk-next-step { display: inline-block; font-weight: 700; color: #fff; background: #23689d; padding: 7px 12px; border-radius: 5px; }
+  .xk-start-related { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 18px; }
   details.section-collapsible > summary { list-style: none; cursor: pointer; padding: 0; margin: 0; }
   details.section-collapsible > summary::-webkit-details-marker { display: none; }
   details.section-collapsible > summary > h2 { margin: 44px 0 0 0; position: relative; padding-right: 50px; }
@@ -13415,17 +13453,6 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   </menu>
 </dialog>
 
-{% if is_first_run %}
-<!-- ===== WELCOME BANNER (роутер не подключён) ===== -->
-<div style="margin: 20px 0; padding: 20px 24px; background: linear-gradient(135deg, #fff8e7 0%, #fef3d5 100%); border: 2px solid #e80; border-radius: 10px; box-shadow: 0 2px 8px rgba(232, 136, 0, 0.15);">
-  <h3 style="margin: 0 0 10px; color: #7a5500; font-size: 1.3em;">👋 Добро пожаловать! Настроить подключение к роутеру</h3>
-  <p style="margin: 0 0 12px; line-height: 1.55; color: #5a4500;">
-    {% if geoip_router_reachable %}Панель видит роутер. Список выходов пока пуст.{% else %}Для начала работы проверить подключение панели к SSH Entware.{% endif %}
-  </p>
-  <p><a href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;">Подключение к роутеру</a> · <a href="#help-install-xkeen" onclick="openHelpAnchor('help-install-xkeen'); return false;">Установка XKeen с нуля на новый роутер</a></p>
-</div>
-{% endif %}
-
 {% if structure and structure.outdated %}
 <!-- ===== БАННЕР: структура на роутере отстала ===== -->
 <div style="background:#fff3cd; border:2px solid #e6a817; border-radius:8px; padding:14px 18px; margin:14px 0; display:flex; align-items:center; gap:14px; flex-wrap:wrap;">
@@ -13445,8 +13472,50 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 </div>
 {% endif %}
 
+<!-- ===== НАЧАЛО РАБОТЫ ===== -->
+<h2 data-xk-help="help-first-steps" class="sec-start" id="getting-started" data-xk-section-id="getting-started" data-search-keywords="первый запуск с чего начать заново настройка новой панели">С чего начать</h2>
+<div class="card xk-start">
+  <div class="xk-start-status">
+    {% if not geoip_router_reachable %}
+    <strong>Связь с роутером пока не подтверждена.</strong>
+    <a class="xk-next-step" href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;">Подключить роутер</a>
+    {% elif not vless_tags %}
+    <strong>Роутер отвечает. Список подключений VLESS пока пуст.</strong>
+    <a class="xk-next-step" href="#sub-url" onclick="openHelpAnchor('sub-url'); return false;">Добавить свою подписку</a>
+    {% else %}
+    <strong>Роутер отвечает. Подключений VLESS в списке: {{ vless_tags|length }}.</strong>
+    {% endif %}
+  </div>
+  <ol class="xk-start-steps" aria-label="Порядок первой настройки">
+    <li>
+      {% if geoip_router_reachable %}
+      <a href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;">Подключить роутер</a>
+      {% else %}
+      <strong>Связь с роутером</strong>
+      {% endif %}
+      <span>Для управления нужны адрес роутера, порт, имя пользователя и ключ SSH. Для нового Keenetic сначала <a href="#help-install-xkeen" onclick="openHelpAnchor('help-install-xkeen'); return false;">установить XKeen на роутер</a>.</span>
+    </li>
+    <li>
+      {% if not geoip_router_reachable or vless_tags %}
+      <a href="#sub-url" onclick="openHelpAnchor('sub-url'); return false;">Добавить свою подписку</a>
+      {% else %}
+      <strong>Подключения провайдера</strong>
+      {% endif %}
+      <span>Посмотреть, какие подключения предлагает провайдер, и выбрать нужные.</span>
+    </li>
+    <li>
+      <a href="#channels-routing" onclick="openHelpAnchor('channels-routing'); return false;">Выбрать, куда направить трафик</a>
+      <span>Настроить основной и резервный выходы. Отдельные каналы позволяют выбрать другой выход для <a href="#ai-channel" onclick="openHelpAnchor('ai-channel'); return false;">AI</a> или <a href="#help-channels" onclick="openHelpAnchor('help-channels'); return false;">других сервисов</a>.</span>
+    </li>
+  </ol>
+  <div class="xk-start-related">
+    <a href="#help-ai-recovery" onclick="openHelpAnchor('help-ai-recovery'); return false;">Восстановить настройки после замены компьютера или роутера</a>
+    <a href="#help-router-diagnostics" onclick="openHelpAnchor('help-router-diagnostics'); return false;">Проверить, почему не работает подключение</a>
+  </div>
+</div>
+
 <!-- ===== ВЫБОР ОСНОВНОГО / РЕЗЕРВНОГО (вверху) ===== -->
-<h2 class="sec-routing">🎯 Основное и резервное подключение <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— маршрутизация и watchdog</span></h2>
+<h2 data-xk-help="help-channels" class="sec-routing" id="channels-routing">🎯 Основное и резервное подключение <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— маршрутизация и watchdog</span></h2>
 <div class="card">
   <h3 class="subsec subsec-status">🎛 Каналы и текущее состояние watchdog</h3>
   <div style="margin-bottom: 12px;">
@@ -13515,9 +13584,10 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   </div>
 
   <div class="row" style="margin-top: 16px;">
-    <div class="col" data-xk-sub="🤖 AI">
+    <div class="col" id="ai-channel" data-xk-sub="🤖 AI" data-xk-help="help-ai-channel">
+      <div class="xk-context-help"><a class="btn btn-sm btn-secondary" href="#help-ai-channel" onclick="openHelpAnchor('help-ai-channel'); return false;">Помощь</a><span>Как выбрать общий выход для AI</span></div>
       <div class="channel-card cc-ai">
-        <label class="col-header col-ai">🤖 AI-sticky outbound <a href="#help-scenarios" onclick="openHelpAnchor('help-scenarios'); return false;" style="font-size: 0.75em; color: #468; text-decoration: none; margin-left: 6px; font-weight: normal;" title="Открыть «🎯 Готовые сценарии» — рекомендации по AI-каналу (Claude/ChatGPT не работают с RU-IP, нужен EU/US с kill-switch)">❓ помощь</a></label>
+        <label class="col-header col-ai">🤖 Общий канал AI</label>
         <div class="channel-card-body">
           <select id="select-ai" style="width: 100%; padding: 7px; font-size: 0.95em; border: 1px solid #ccc; border-radius: 4px;">
             {% for grp in vless_option_groups %}
@@ -13588,7 +13658,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
               <label style="font-size: 0.85em; display: block; cursor: pointer; margin-top: 6px;">
                 <input type="checkbox" id="ai-chain-allow-ru" {% if targets.ai_chain_allow_ru %}checked{% endif %} onchange="chainRender('ai')">
                 Пускать российские узлы в цепочку
-                <span class="subtitle" style="font-weight: normal;">— по умолчанию выключено: с российского IP Anthropic и OpenAI блокируют аккаунт</span>
+                <span class="subtitle" style="font-weight: normal;">— разрешает выходы с таким признаком в списках канала. Доступность проверяется для нужного сервиса.</span>
               </label>
               <button class="btn" style="margin-top: 8px; background: #6a3;" onclick="saveChannelChain('ai')" title="Записать цепочку в watchdog.config. Watchdog применит её при следующей проверке.">💾 Сохранить цепочку</button>
               <p class="subtitle" style="margin: 6px 0 0; font-size: 0.82em;">Служебные каналы (<code>direct</code>, <code>block</code>) в цепочку не ставятся: watchdog считает их всегда живыми, и AI-трафик ушёл бы напрямую с IP роутера.</p>
@@ -13647,6 +13717,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
               <p id="ai-tls-status" aria-live="polite"></p>
               <ul id="ai-tls-targets"></ul>
             </details>
+<div class="xk-context-help"><a class="btn btn-sm btn-secondary" href="#help-ai-check" onclick="openHelpAnchor('help-ai-check'); return false;">Помощь</a><span>Как проверить соединение и доступ к модели</span></div>
             <p id="ai-access-monitor-status" aria-live="polite" hidden></p>
             <p id="ai-access-advice" aria-live="polite"></p>
             <p id="ai-region-result" aria-live="polite">Проверяется публичный список регионов…</p>
@@ -13658,21 +13729,26 @@ XKEEN_TEMPLATE = r"""<!doctype html>
             <div id="ai-access-route-result" aria-live="polite"></div>
             <small>Проверка правил читает конфигурацию XKeen. Фактический маршрут подтверждается отдельным замером с устройства.</small>
           </details>
-          <details id="antigravity-monitor" style="margin: 8px 0;">
+          <details id="antigravity-monitor" style="margin: 8px 0;" ontoggle="if (this.open && !antigravityDevices) checkAntigravityRoutes()">
             <summary><strong>Google Antigravity и Gemini — ошибки RU / HTTP 403</strong></summary>
+<div class="xk-context-help"><a class="btn btn-sm btn-secondary" href="#help-ai-assign" onclick="openHelpAnchor('help-ai-assign'); return false;">Помощь</a><span>Настройка, проверка и снятие правила Antigravity</span></div>
             <p class="text-muted">Локальный монитор читает журнал на компьютере с Antigravity. При свежей ошибке панель проверяет правила маршрутизации.</p>
             <p id="antigravity-monitor-status" aria-live="polite">Проверяю наличие локального монитора…</p>
             <button type="button" class="btn btn-sm" data-search-keywords="Antigravity диагностика RU 403 AICode проверить маршрут" onclick="checkAntigravityRoutes()">Проверить правила Antigravity</button>
             <div id="antigravity-route-status" aria-live="polite" style="margin-top: 6px;"></div>
             <h4>Выделенный IPv6-выход Antigravity</h4>
-            <p>Указать профиль, созданный для трех API. Настройка относится к одному компьютеру и сохраняет общий AI-канал.</p>
+            <p>В списке показаны компьютеры с отдельным правилом. Для нового устройства требуется его локальный IPv4.</p>
+            <p><a href="#help-ai-device" onclick="openHelpAnchor('help-ai-device'); return false;">Как выбрать подключение для AI и проверить его</a> · <a href="#help-ai-remove" onclick="openHelpAnchor('help-ai-remove'); return false;">Как снять отдельное правило</a></p>
+            <label for="antigravity-device">Компьютер</label>
+            <select id="antigravity-device" onchange="pickAntigravityDevice(this.value)"><option value="">Новый компьютер</option></select>
             <label for="antigravity-client-address">IPv4 компьютера</label>
-            <input id="antigravity-client-address" type="text" inputmode="decimal" placeholder="Например, 192.168.1.20">
+            <input id="antigravity-client-address" type="text" inputmode="decimal" placeholder="Например, 192.168.1.20" oninput="showAntigravityDevice(true)">
+            <p id="antigravity-current-exit" aria-live="polite"></p>
             <label for="antigravity-exit">Выход gRPC с TLS</label>
             <select id="antigravity-exit"><option value="">Сначала проверить правила</option></select>
             <p>
-              <button type="button" class="btn btn-sm" onclick="saveAntigravityRule('save')">Применить правило Antigravity</button>
-              <button type="button" class="btn btn-sm btn-secondary" onclick="saveAntigravityRule('remove')">Снять отдельное правило</button>
+              <button id="antigravity-save" type="button" class="btn btn-sm" disabled onclick="saveAntigravityRule('save')">Применить для этого ПК</button>
+              <button id="antigravity-remove" type="button" class="btn btn-sm btn-secondary" disabled onclick="saveAntigravityRule('remove')">Снять для этого ПК</button>
             </p>
             <p id="antigravity-apply-status" aria-live="polite"></p>
             <h4>Отдельный аккаунт Google</h4>
@@ -13722,7 +13798,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
             <div style="margin-top: 8px;">
               <p class="subtitle" style="font-size: 0.85em; margin: 0 0 8px;">Дополнительно к ручному списку выше. Категория = весь набор доменов сервиса из <code>geosite_v2fly.dat</code>. После <code>xkeen -ug</code> новые поддомены подхватываются автоматически.</p>
               <div style="background: #e8f5e9; border-left: 3px solid #2e7d32; padding: 6px 10px; margin: 0 0 8px; font-size: 0.82em; color: #1b4d1f;">
-                ℹ️ AI-категории <strong>безопасны через любой VPN-канал</strong> — нет региональных блокировок на стороне сети. <strong>Но AI-канал должен быть зарубежным</strong> (Нидерланды/Германия/...) — через RU-IP OpenAI/Anthropic банят аккаунты. Настраивается в dropdown «🤖 AI-sticky outbound» выше.
+                Категории задают, какие домены направляются через общий канал AI. Доступ зависит от правил сервиса, региона выхода и аккаунта. Проверка доступности находится в «Доступ и маршруты AI».
               </div>
               <div style="margin-bottom: 6px;">
                 <button type="button" class="btn btn-sm" style="margin: 2px;" onclick="addAIExtCat('openai')" title="Добавить категорию openai (все домены ChatGPT/OpenAI из geosite_v2fly.dat). Автоподхват новых поддоменов после xkeen -ug.">🟢 openai</button>
@@ -13754,7 +13830,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
         </div>
       </div>
     </div>
-    <div class="col" data-xk-sub="📺 YouTube">
+    <div class="col" data-xk-sub="📺 YouTube" data-xk-help="help-youtube-channel">
       <div class="channel-card cc-yt">
         <label class="col-header col-yt">📺 YouTube-sticky outbound <a href="#help-yt-recaptcha" onclick="openHelpAnchor('help-yt-recaptcha'); return false;" style="font-size: 0.75em; color: #468; text-decoration: none; margin-left: 6px; font-weight: normal;" title="Если YouTube показывает reCAPTCHA «подозрительный трафик» — открыть Сценарий 2 в Помощи. Там полный комплекс настроек: 🇷🇺 Рецепт A для RU-канала + 🇳🇱 Рецепт B для EU/US-канала.">❓ помощь</a></label>
         <div class="channel-card-body">
@@ -13955,7 +14031,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 
   <!-- ===== «📱 Зарубежные сервисы» канал (FOREIGN_*) — Meta/Telegram/Twitter/Discord через ЗАГРАН-exit ===== -->
   <div class="row" style="margin-top: 16px;">
-    <div class="col" data-xk-sub="📱 Зарубежные сервисы">
+    <div class="col" data-xk-sub="📱 Зарубежные сервисы" data-xk-help="help-foreign">
       <div class="channel-card">
         <label class="col-header" style="color:#8e44ad;">📱 «Зарубежные сервисы» — sticky outbound <a href="#help-foreign" onclick="openHelpAnchor('help-foreign'); return false;" style="font-size: 0.75em; color: #468; text-decoration: none; margin-left: 6px; font-weight: normal;" title="Открыть «📱 Зарубежные сервисы» в Помощи — зачем канал и какой выход выбирать">❓ помощь</a></label>
         <div class="channel-card-body">
@@ -14161,7 +14237,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     </div>
   </div>
 
-  <div class="domain-section" data-xk-sub="🔀 Домены .ru через VPN" data-xk-page-id="ru-vpn">
+  <div class="domain-section" data-xk-sub="🔀 Домены .ru через VPN" data-xk-help="help-domain-ru" data-xk-page-id="ru-vpn">
     <h3 class="domain-section-header">Домены .ru через VPN</h3>
     <div class="domain-section-body" style="padding: 12px 16px;">
       <p class="subtitle">Указать сайты в зоне .ru, которые должны идти через VPN. Остальные .ru по базовому правилу идут напрямую.</p>
@@ -14230,7 +14306,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 
   <!-- ===== «🌐 Через IPv6» канал (IPV6_*) — IPv6-only сайты через узел с IPv6-выходом ===== -->
   <div class="row" style="margin-top: 16px;">
-    <div class="col" data-xk-sub="🌐 Через IPv6">
+    <div class="col" data-xk-sub="🌐 Через IPv6" data-xk-help="help-channel-ipv6">
       <div class="channel-card">
         <label class="col-header" style="color:#2980b9;">🌐 «Через IPv6» — sticky outbound</label>
         <div class="channel-card-body">
@@ -14238,7 +14314,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
             {% for grp in vless_option_groups %}
             <optgroup label="📦 {{ grp.name }}">
               {% for opt in grp.options %}
-              <option value="{{ opt.tag }}" {% if opt.tag == targets.ipv6_tag %}selected{% endif %} style="background-color: {{ grp.bg }};">{% if opt.is_direct %}🌐 Напрямую без VPN (НЕ годится — у роутера нет IPv6){% else %}{{ grp.name }} · {{ opt.tag }}{% endif %}</option>
+              <option value="{{ opt.tag }}" {% if opt.tag == targets.ipv6_tag %}selected{% endif %} style="background-color: {{ grp.bg }};">{% if opt.is_direct %}🌐 Напрямую без VPN (требуется IPv6 на роутере){% else %}{{ grp.name }} · {{ opt.tag }}{% endif %}</option>
               {% endfor %}
             </optgroup>
             {% endfor %}
@@ -14247,7 +14323,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
           <div id="info-ipv6" class="outbound-info"></div>
           <p class="subtitle">Канал для <strong>IPv6-only сайтов</strong> (есть только AAAA-запись, напр. <code>ntc.party</code>). Роутер выдаёт таким доменам fake-IP <code>198.18.0.1</code> и заворачивает сюда, а выбранный <strong>узел открывает реальный IPv6</strong>.</p>
           <div style="background: #e7f5ff; border-left: 3px solid #3498db; padding: 8px 10px; margin: 6px 0 0; font-size: 0.85em; color: #1a5276;">
-            ⚠️ Узел обязан уметь <strong>IPv6-выход</strong> (egress IPv6) и восстанавливать домен из fake-IP (sniffing <code>routeOnly:false</code>). Надёжнее всего — <strong>свой VPS</strong>. Сторонние RU-узлы и «Напрямую» здесь не сработают.
+            ⚠️ Узел обязан уметь <strong>IPv6-выход</strong> (egress IPv6) и восстанавливать домен из fake-IP (sniffing <code>routeOnly:false</code>). Надёжнее всего — <strong>свой VPS</strong>. Для прямого выхода нужен рабочий IPv6 на роутере. Для VPN-профиля нужен IPv6 у поставщика подключения.
           </div>
           <button class="btn btn-sm" style="margin-top: 8px; background: #16a085;" onclick="checkIpv6Node()" title="Проверить по реальному маршруту с этого ПК, открывает ли выбранный узел IPv6-only сайт (ntc.party или домены из списка ниже). Запускать ПОСЛЕ «Сохранить outbound» и «Сохранить домены» (≤1 мин на применение).">🔎 Проверить, открывает ли узел IPv6</button>
           <div id="ipv6-check-result" style="margin-top: 4px;"></div>
@@ -14277,7 +14353,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   <div class="row" style="gap: 16px; margin-top: 16px;">
   <div class="col" style="flex: 1 1 460px; min-width: 0;">
   <!-- DIRECT домены — сайты идут напрямую без VPN -->
-  <div class="domain-section ds-direct" data-xk-sub="↪️ Напрямую">
+  <div class="domain-section ds-direct" data-xk-sub="↪️ Напрямую" data-xk-help="help-route-direct">
     <h3 class="domain-section-header">↪️ Сайты НАПРЯМУЮ без VPN <span class="subsec-hint">(DIRECT — пойдут через провайдера, без VPN)</span> <a href="#help-scenarios" onclick="openHelpAnchor('help-scenarios'); return false;" style="font-size: 0.7em; color: #468; text-decoration: none; margin-left: 8px; font-weight: normal;" title="Открыть «🎯 Готовые сценарии» — там объяснение когда нужны DIRECT-домены (банки, Госуслуги, российские сервисы которые блокируют не-RU IP)">❓ помощь</a></h3>
     <div class="domain-section-body">
       <p class="subtitle">
@@ -14317,7 +14393,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 
   <div class="col" style="flex: 1 1 460px; min-width: 0;">
   <!-- BLOCK домены — полностью заблокировать (outbound `block` / blackhole) -->
-  <div class="domain-section ds-block" data-xk-sub="⛔ Блокировать">
+  <div class="domain-section ds-block" data-xk-sub="⛔ Блокировать" data-xk-help="help-route-block">
     <h3 class="domain-section-header">⛔ Заблокированные сайты <span class="subsec-hint">(BLOCK — outbound `block`/blackhole, пакеты дропаются)</span> <a href="#help-scenarios" onclick="openHelpAnchor('help-scenarios'); return false;" style="font-size: 0.7em; color: #468; text-decoration: none; margin-left: 8px; font-weight: normal;" title="Открыть «🎯 Готовые сценарии» — там пресеты BLOCK для Windows Update / Telemetry / Adobe Genuine / Office Telemetry">❓ помощь</a></h3>
     <div class="domain-section-body">
       <p class="subtitle">
@@ -14349,7 +14425,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   </div><!-- /row DIRECT+BLOCK -->
 
   <!-- Базовые правила маршрутизации -->
-  <details class="domain-section ds-template-rules" style="margin: 16px 0; padding: 0; border-radius: 4px;">
+  <details data-xk-help="help-base-rules" class="domain-section ds-template-rules" style="margin: 16px 0; padding: 0; border-radius: 4px;">
     <summary style="cursor: pointer; padding: 10px 14px; background: #6c757d; color: #fff; border-radius: 4px; font-weight: 700;">📐 Базовые правила маршрутизации</summary>
     <div style="padding: 12px 16px; background: #fafafa; border: 1px solid #ddd; border-top: 0; border-radius: 0 0 4px 4px;">
       <p class="subtitle" style="margin-top: 0;">
@@ -14364,7 +14440,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     </div>
   </details>
 
-  <div class="domain-section ds-clients" data-xk-sub="Правила Telegram для устройств" data-xk-page-id="client-service" id="client-service-routes">
+  <div class="domain-section ds-clients" data-xk-sub="Правила Telegram для устройств" data-xk-help="help-telegram-devices" data-xk-page-id="client-service" id="client-service-routes">
     <h3 class="domain-section-header">Правила Telegram для устройств</h3>
     <div class="domain-section-body">
       <p class="subtitle">Если Telegram на одном устройстве регулярно зависает при загрузке видео или файлов, можно направить его через выход gRPC. Правило действует на TCP-соединения к адресам Telegram с выбранного IPv4.</p>
@@ -14404,7 +14480,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   </div>
 
   <!-- v1.7.6 — Клиенты в политике XKeen (read-only) -->
-  <div class="domain-section ds-clients" data-xk-sub="👥 Клиенты">
+  <div class="domain-section ds-clients" data-xk-sub="👥 Клиенты" data-xk-help="help-policy-clients">
     <h3 class="domain-section-header">👥 Клиенты в политике XKeen <span class="subsec-hint">(менять политику прямо в таблице через dropdown)</span> <a href="#help-policy-clients" onclick="openHelpAnchor('help-policy-clients'); return false;" style="font-size: 0.85em; color: #468; text-decoration: none; font-weight: normal;" title="Открыть тему справки «👥 Клиенты в политике XKeen»">❓ помощь</a></h3>
     <div class="domain-section-body">
       <p class="subtitle">
@@ -14479,7 +14555,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     </div>
   </details>
 
-  <details class="subsec subsec-log">
+  <details data-xk-help="help-watchdog-log" class="subsec subsec-log">
     <summary>📋 Лог watchdog <span class="subsec-hint">(последние 30 строк — события переключений)</span></summary>
     <div class="subsec-body">
     <pre class="log" style="margin: 0;">{% for line in watchdog.log %}{{ line }}
@@ -14492,7 +14568,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 
 <!-- ===== ЦЕПОЧКА FAILOVER (отдельный раздел, важная штука, сворачиваемая) ===== -->
 <details class="section-collapsible">
-<summary><h2 class="sec-chain">⛓️ Цепочка резерва (FAILOVER) <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— порядок перебора резервных каналов watchdog'ом</span></h2></summary>
+<summary><h2 data-xk-help="help-failover" class="sec-chain">⛓️ Цепочка резерва (FAILOVER) <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— порядок перебора резервных каналов watchdog'ом</span></h2></summary>
 <div class="card">
   <p class="subtitle" style="margin-top: 0;">
     Watchdog при падении PRIMARY пробует резервные каналы <strong>сверху вниз по этой таблице</strong>
@@ -14503,6 +14579,10 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     чтобы при падении Provider A не переключаться на платную Provider B, а только на резервные Provider A.
   </p>
   <style>
+    .xk-context-help { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:4px 0 12px; }
+    .xk-context-help > a { display:inline-block; text-decoration:none; white-space:nowrap; }
+    .xk-context-help > span { font-size:.9em; }
+
     #failover-chain tr.draggable { cursor: grab; user-select: none; }
     #failover-chain tr.draggable:hover { background: #f5f5e8 !important; }
     #failover-chain tr.dragging { opacity: 0.4; }
@@ -14564,7 +14644,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 </details>
 
 <!-- ===== ALL OUTBOUNDS ===== -->
-<h2 class="sec-list">📋 Все outbounds <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— {{ outbounds|length }} шт., сгруппированы по провайдерам</span>
+<h2 data-xk-help="help-subscriptions" class="sec-list">📋 Все outbounds <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— {{ outbounds|length }} шт., сгруппированы по провайдерам</span>
 </h2>
 <div class="card">
   <div style="text-align: right; margin: -6px 0 4px;"><a href="#help-subscriptions" onclick="openHelpAnchor('help-subscriptions'); return false;" style="font-size: 0.85em; color: #468; text-decoration: none; font-weight: normal;" title="Открыть тему справки «📦 Подписки, группы и бейджи»">❓ помощь</a></div>
@@ -14793,9 +14873,9 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 
 <!-- ===== ADD OUTBOUND ===== -->
 <details class="section-collapsible">
-<summary><h2 data-search-keywords="добавить сервер новый выход создать подключение импорт vless" class="sec-add">➕ Добавить новый outbound <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— vless:// URL или JSON-конфиг</span></h2></summary>
+<summary><h2 data-xk-help="help-add-outbound" data-search-keywords="добавить сервер новый выход создать подключение импорт vless" class="sec-add">➕ Добавить новый outbound <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— vless:// URL или JSON-конфиг</span></h2></summary>
 <div class="card">
-  <div style="text-align: right; margin: -6px 0 4px;"><a href="#help-add-outbound" onclick="openHelpAnchor('help-add-outbound'); return false;" style="font-size: 0.85em; color: #468; text-decoration: none; font-weight: normal;" title="Открыть тему справки «➕ Добавление outbound'ов»">❓ помощь</a></div>
+  <div class="xk-context-help"><a class="btn btn-sm btn-secondary" href="#help-add-outbound" onclick="openHelpAnchor('help-add-outbound'); return false;">Помощь</a><span>Как добавить отдельную ссылку VLESS или JSON</span></div>
   <div class="form-row">
     <label>vless:// URL или JSON-конфиг от провайдера</label>
     <textarea id="payload" placeholder='vless://uuid@host:port?type=...&security=reality&...#tag
@@ -14831,9 +14911,9 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 </details>
 
 <details class="section-collapsible">
-<summary><h2 data-search-keywords="импорт подписки загрузить подписку ссылка провайдер обновление subscription" class="sec-sync">📡 Обновить из подписки <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— provider sync</span></h2></summary>
+<summary><h2 data-xk-help="help-ai-import" data-search-keywords="импорт подписки загрузить подписку ссылка провайдер обновление subscription" class="sec-sync">📡 Обновить из подписки <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— provider sync</span></h2></summary>
 <div class="card">
-  <div style="text-align: right; margin: -6px 0 4px;"><a href="#help-add-outbound" onclick="openHelpAnchor('help-add-outbound'); return false;" style="font-size: 0.85em; color: #468; text-decoration: none; font-weight: normal;" title="Открыть тему справки «➕ Добавление outbound'ов (sync с подписки)»">❓ помощь</a></div>
+  <div class="xk-context-help"><a class="btn btn-sm btn-secondary" href="#help-ai-import" onclick="openHelpAnchor('help-ai-import'); return false;">Помощь</a><span>Как импортировать свою подписку</span></div>
   <p class="subtitle" style="margin-top: 0;">
     Если провайдер обновил параметры (UUID, ключи, host, порт) — ввести URL подписки сюда,
     дашборд скачает свежий список vless URLs и обновит существующие outbound'ы
@@ -14842,8 +14922,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     из подписки или <strong>удалять отсутствующие</strong>.
   </p>
   <p class="subtitle" style="margin-top: 0;">
-    ⚠️ Не все провайдеры разрешают прямой fetch подписки — Provider A, например, требует Happ-клиент.
-    Для них — через <code>Import-Provider ABatch.ps1</code> или ручную копию URL'ов.
+    Если провайдер ограничивает загрузку подписки, может понадобиться совместимая ссылка или отдельная ссылка VLESS.
   </p>
   {% if saved_sub_urls %}
   <div style="margin-top: 6px; padding: 6px 10px; background:#f0f5f8; border-left: 3px solid #2a7; border-radius: 3px; font-size: 0.88em;">
@@ -14875,16 +14954,14 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     </label>
     <label style="display: block; cursor: pointer;">
       <input type="checkbox" id="sub-update-expires" checked> 📅 <strong>Автоматически обновлять дату истечения</strong>
-      <span class="subtitle" style="color:#888;">— если провайдер шлёт <code>Subscription-Userinfo: expire=&lt;ts&gt;</code> header (Provider B умеет, Provider A нет). Если у группы уже была своя дата — будет предупреждение</span>
+      <span class="subtitle" style="color:#888;">— если провайдер шлёт <code>Subscription-Userinfo: expire=&lt;ts&gt;</code> header. Если у группы уже была своя дата — будет предупреждение</span>
     </label>
   </div>
   <div id="sub-preview" style="margin-top: 12px;"></div>
   <p class="subtitle" style="margin-top: 8px; font-size: 0.85em;">
     Matching по <strong>tag</strong> (текст после <code>#</code> в URL). Если в подписке
     <code>...#provider-a-nl</code> — обновится outbound с tag=<code>provider-a-nl</code>.<br>
-    ⚠️ <strong>Имена должны совпадать!</strong> Provider A часто даёт <code>#Netherlands</code> а не <code>#provider-a-nl</code> —
-    тогда выгоднее использовать «🔄 Обновить» в таблице ниже на каждом outbound отдельно
-    (или <code>Import-Provider ABatch.ps1</code> с переименованием).<br>
+    Для обновления нужны одинаковые имена в подписке и на роутере. Если имя изменилось, следует проверить соответствие в предпросмотре.<br>
     💡 Сначала «Предпросмотр» — он покажет, что найдено и что совпадёт.
   </p>
 </div>
@@ -14893,9 +14970,9 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 
 
 <!-- ===== БЭКАП / ВОССТАНОВЛЕНИЕ ===== -->
-<h2 class="sec-backup">💾 Бэкап и восстановление <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— конфиги XKeen одним файлом</span></h2>
+<h2 data-xk-help="help-backup" class="sec-backup">💾 Бэкап и восстановление <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— конфиги XKeen одним файлом</span></h2>
 <div class="card">
-  <div style="text-align: right; margin: -6px 0 4px;"><a href="#help-backup" onclick="openHelpAnchor('help-backup'); return false;" style="font-size: 0.85em; color: #468; text-decoration: none; font-weight: normal;" title="Открыть тему справки «💾 Бэкап и восстановление»">❓ помощь</a></div>
+  <div class="xk-context-help"><a class="btn btn-sm btn-secondary" href="#help-backup" onclick="openHelpAnchor('help-backup'); return false;">Помощь</a><span>Как скачать резервную копию и восстановить настройки</span></div>
   <p class="subtitle" style="margin-top: 0;">
     Сохраняет конфиги XKeen, правила Telegram для устройств и настройку автодобавления одним файлом.
     <details style="display: inline; margin-left: 4px;" data-xk-keep-inline>
@@ -15025,8 +15102,9 @@ XKEEN_TEMPLATE = r"""<!doctype html>
 <!-- ====== Конфигурационные разделы (редко меняются — перенесены в конец) ====== -->
 <!-- ===== ПОДКЛЮЧЕНИЕ К РОУТЕРУ (runtime overrides) ===== -->
 <details class="section-collapsible" id="section-router-config" {% if is_first_run %}open{% endif %}>
-<summary><h2 class="sec-router">🔧 Подключение к роутеру <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— SSH-настройки, нужны при смене роутера или передаче панели другу</span></h2></summary>
+<summary><h2 data-xk-help="help-router-setup" class="sec-router">🔧 Подключение к роутеру <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— SSH-настройки, нужны при смене роутера или передаче панели другу</span></h2></summary>
 <div class="card">
+  <div class="xk-context-help"><a class="btn btn-sm btn-secondary" href="#help-router-setup" onclick="openHelpAnchor('help-router-setup'); return false;">Помощь</a><span>Как выйти на связь с Keenetic и проверить SSH</span></div>
   <p class="subtitle" style="margin-top: 0;">
     Эти настройки используются для SSH-доступа к Keenetic (чтение и запись XKeen-конфигов).
     По умолчанию берутся из <code>config_local.py</code>, но любое поле можно <strong>переопределить отсюда</strong> —
@@ -15128,7 +15206,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
   </div>
 
   <!-- ====== HELP: как получить SSH-ключ и записать на роутер ====== -->
-  <details id="ssh-key-guide" style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 14px;">
+  <details id="ssh-key-guide" data-xk-help="help-router-setup" style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 14px;">
     <summary style="cursor: pointer; font-weight: 700; color: #36a; font-size: 1.05em;">
       ❓ Как получить SSH-ключ и записать его на роутер (пошагово)
     </summary>
@@ -15246,7 +15324,7 @@ echo OK</pre>
 
 <!-- ===== УПРАВЛЕНИЕ XKEEN — status/restart/update buttons ===== -->
 <details class="section-collapsible">
-<summary><h2 class="sec-xkmgmt">🛠 Управление XKeen <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— status, restart, обновления xkeen-cli</span></h2></summary>
+<summary><h2 data-xk-help="help-router-maintenance" class="sec-xkmgmt">🛠 Управление XKeen <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— status, restart, обновления xkeen-cli</span></h2></summary>
 <div class="card">
   <p class="subtitle" style="margin-top: 0;">
     Прямой доступ к <code>xkeen</code> CLI на роутере — раньше эти команды нужно было запускать руками через SSH.
@@ -15330,7 +15408,7 @@ echo OK</pre>
   </div>
 
   <!-- ====== ГДЕ ПРИМЕНЯЮТСЯ GEOFILE-БАЗЫ ====== -->
-  <details id="dat-categories-section" open style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 14px;">
+  <details data-xk-help="help-v2fly-geoip" id="dat-categories-section" open style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 14px;">
     <summary style="cursor: pointer; font-weight: 700; color: #2e7d32; font-size: 1.05em;">
       📍 Где применяются GeoFile-базы (категории geosite/geoip в правилах)
     </summary>
@@ -15367,7 +15445,7 @@ echo OK</pre>
 
 <!-- ===== 🚨 АЛЕРТЫ при падении xray (v1.7.19-v1.7.21) ===== -->
 <details class="section-collapsible">
-<summary><h2 class="sec-xkmgmt">🚨 Алерты при падении xray <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— индикатор в шапке + browser-алерты + Windows toast</span></h2></summary>
+<summary><h2 data-xk-help="help-xray-alerts" class="sec-xkmgmt">🚨 Алерты при падении xray <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— индикатор в шапке + browser-алерты + Windows toast</span></h2></summary>
 <div class="card">
   <p class="subtitle" style="margin-top: 0;">
     Дашборд раз в минуту опрашивает <code>xkeen -status</code> на роутере и отображает состояние xray в шапке. При падении xray срабатывают визуальные и звуковые алерты — разные сценарии в зависимости от того, где находится пользователь в этот момент.
@@ -15440,7 +15518,7 @@ ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p {{ keenetic_se
 
 <!-- ===== 🛡 KILL-SWITCH ПОЛИТИКИ XKEEN (v1.1.0) ===== -->
 <details class="section-collapsible">
-<summary><h2 class="sec-killswitch">🛡 Kill-switch политики XKeen <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— в окне перезапуска XKeen трафик не уходит напрямую</span></h2></summary>
+<summary><h2 data-xk-help="help-killswitch" class="sec-killswitch">🛡 Kill-switch политики XKeen <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— в окне перезапуска XKeen трафик не уходит напрямую</span></h2></summary>
 <div class="card">
   <div style="text-align: right; margin: -6px 0 4px;"><a href="#help-killswitch" onclick="openHelpAnchor('help-killswitch'); return false;" style="font-size: 0.85em; color: #468; text-decoration: none; font-weight: normal;" title="Открыть тему справки «🛡 Kill-switch политики XKeen»">❓ помощь</a></div>
   <p class="subtitle" style="margin-top: 0;">
@@ -15476,7 +15554,7 @@ ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p {{ keenetic_se
 
 <!-- ===== 🚑 RESCUE / RECOVERY / AUTO-REPAIR (v1.5.1) ===== -->
 <details class="section-collapsible">
-<summary><h2 class="sec-rescue">🚑 Восстановление и диагностика <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— если xkeen не запускается / что-то сломалось</span></h2></summary>
+<summary><h2 data-xk-help="help-router-diagnostics" class="sec-rescue">🚑 Восстановление и диагностика <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— если xkeen не запускается / что-то сломалось</span></h2></summary>
 <div class="card">
   <p class="subtitle" style="margin-top: 0;">
     <strong>Единая точка</strong> для починки и диагностики. Если xkeen не запускается, что-то странно работает или хочется проверить состояние конфигов на роутере — сначала <strong>сюда</strong>.
@@ -15494,7 +15572,7 @@ ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p {{ keenetic_se
   <div id="diagnose-output" style="margin-top: 12px;"></div>
 
   <!-- ===== 🔎 Проверка конкретного сайта (rkn_checker, послойно) ===== -->
-  <div data-xk-sub="🔎 Почему не работает сайт" style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 16px;">
+  <div data-xk-sub="🔎 Почему не работает сайт" data-xk-help="help-site-diagnose" style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 16px;">
     <h3 style="margin: 0 0 6px; font-size: 1.05em; color: #6a1a1a;">🔎 Почему не работает сайт?</h3>
     <p class="subtitle" style="margin: 0 0 10px;">
       Послойная проверка (DNS → TCP → TLS → HTTP) — показывает <em>на каком уровне</em> рвётся соединение (DNS-подмена, TLS-DPI по SNI, TCP-reset, заглушка провайдера).<br>
@@ -15509,7 +15587,7 @@ ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p {{ keenetic_se
   </div>
 
   <!-- ===== 🔁 Синхронизация IP template с подпиской (ремонт; кнопка активна только при расхождении) ===== -->
-  <div data-xk-sub="🔁 Синхронизация IP" style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 16px;">
+  <div data-xk-sub="🔁 Синхронизация IP" data-xk-help="help-ip-sync" style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 16px;">
     <h3 style="margin: 0 0 6px; font-size: 1.05em; color: #6a1a1a;">🔁 Синхронизация IP template с подпиской</h3>
     <p class="subtitle" style="margin: 0 0 10px;">
       В базовом template есть жёсткий список IP <strong>VPN-серверов</strong> — трафик роутера к ним должен идти <strong>напрямую</strong> (мимо xray), иначе петля и канал не работает. Когда подписка обновляется и IP серверов меняются, список может разойтись: новый сервер «не оживает», старые IP — мусор.<br>
@@ -15565,7 +15643,7 @@ ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p {{ keenetic_se
 
 <!-- ===== TELEGRAM-БОТ ДЛЯ АЛЕРТОВ ===== -->
 <details class="section-collapsible">
-<summary><h2 class="sec-tg" data-search-keywords="настроить уведомления в телеграме включить оповещения в телеграм бот">🤖 Telegram-бот для алертов <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— уведомления о переключениях watchdog и падениях каналов</span></h2></summary>
+<summary><h2 data-xk-help="help-tg-alerts" class="sec-tg" data-search-keywords="настроить уведомления в телеграме включить оповещения в телеграм бот">🤖 Telegram-бот для алертов <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— уведомления о переключениях watchdog и падениях каналов</span></h2></summary>
 <div class="card">
   <p class="subtitle" style="margin-top: 0;">
     Watchdog шлёт в Telegram сообщения о важных событиях: переключение PRIMARY↔FAILOVER,
@@ -15608,7 +15686,7 @@ ssh root@{{ keenetic_settings.current.host or '192.168.1.1' }} -p {{ keenetic_se
   </form>
 
   <!-- Help: как получить токен и chat_id -->
-  <details style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 14px;">
+  <details data-xk-help="help-tg-alerts" style="margin-top: 22px; border-top: 1px dashed #ccc; padding-top: 14px;">
     <summary style="cursor: pointer; font-weight: 700; color: #29b; font-size: 1.05em;">
       ❓ Где взять Bot Token и Chat ID (пошагово)
     </summary>
@@ -15683,12 +15761,12 @@ Use this token to access the HTTP API:
 
 <!-- ===== РАЗДЕЛ «ПОМОЩЬ» — длинная документация для будущей памяти ===== -->
 <details class="section-collapsible">
-<summary><h2 class="sec-router">🐉 Подключение клиентов WireGuard <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— выдача доступов в один клик, правила, анти-DPI</span></h2></summary>
+<summary><h2 data-xk-help="help-wg-client" class="sec-router">🐉 Подключение клиентов WireGuard <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— выдача доступов в один клик, правила, анти-DPI</span></h2></summary>
 <div class="card">
   <p style="margin-top:0;">WireGuard-доступы на роутер: панель сама создаёт подключение на Keenetic, заливает правила межсетевого экрана и NAT по выбранному режиму, сохраняет конфигурацию роутера и отдаёт клиенту QR / <code>.conf</code>. Режим «через xray» сразу заворачивает трафик клиента в анти-DPI. Подпункты: <b>➕ Выдать доступ</b>, <b>📋 Выданные</b> (отзыв), <b>📡 На роутере</b> (все подключения, правила, анти-DPI), <b>🧩 .conf вручную</b>. Настройка удалённой машины — <a href="#help-wg-client" onclick="openHelpAnchor('help-wg-client'); return false;">❓ Помощь → «Удалённый клиент через туннель»</a>.</p>
   <div style="margin:6px 0; padding:8px 10px; background:#fff8e1; border-left:3px solid #f0c200; font-size:0.9em;">⚠ Это <b>обычный WireGuard</b> (не анти-DPI транспорт) — для проводных и стабильных сетей. С мобильного интернета в РФ WireGuard иногда душит DPI оператора (подключается, но трафик не идёт) — тогда нужен VLESS-клиент, а не WireGuard.</div>
 
-  <details style="margin:8px 0; border:1px solid #cdd6df; border-radius:5px; padding:6px 10px; background:#fafcff;">
+  <details data-xk-help="help-wg-issue" style="margin:8px 0; border:1px solid #cdd6df; border-radius:5px; padding:6px 10px; background:#fafcff;">
     <summary style="cursor:pointer; font-weight:600;">➕ Выдать доступ</summary>
     <div style="margin-top:8px;">
       <div style="margin:6px 0;">
@@ -15750,7 +15828,7 @@ Use this token to access the HTTP API:
     </div>
   </details>
 
-  <details style="margin:8px 0; border:1px solid #cdd6df; border-radius:5px; padding:6px 10px;">
+  <details data-xk-help="help-wg-grants" style="margin:8px 0; border:1px solid #cdd6df; border-radius:5px; padding:6px 10px;">
     <summary style="cursor:pointer; font-weight:600;">📋 Выданные</summary>
     <div style="margin-top:8px;">
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
@@ -15763,7 +15841,7 @@ Use this token to access the HTTP API:
     </div>
   </details>
 
-  <details style="margin:8px 0; border:1px solid #cdd6df; border-radius:5px; padding:6px 10px;">
+  <details data-xk-help="help-wg-live" style="margin:8px 0; border:1px solid #cdd6df; border-radius:5px; padding:6px 10px;">
     <summary style="cursor:pointer; font-weight:600;">📡 На роутере — подключения, правила, анти-DPI</summary>
     <div style="margin-top:8px;">
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
@@ -15777,7 +15855,7 @@ Use this token to access the HTTP API:
     </div>
   </details>
 
-  <details style="margin:8px 0; border:1px solid #cdd6df; border-radius:5px; padding:6px 10px;">
+  <details data-xk-help="help-wg-manual" style="margin:8px 0; border:1px solid #cdd6df; border-radius:5px; padding:6px 10px;">
     <summary style="cursor:pointer; font-weight:600;">🧩 .conf вручную для существующего подключения</summary>
     <div style="margin-top:8px;">
       <p class="muted" style="margin-top:0;">Для подключений, созданных не через «Выдать доступ»: панель читает параметры с роутера и собирает клиентский <code>.conf</code> с плейсхолдером приватного ключа. Здесь же — выборочные подсети, адреса-исключения и своя точка подключения (Endpoint).</p>
@@ -16289,7 +16367,7 @@ Use this token to access the HTTP API:
 </script>
 
 <details class="section-collapsible" id="panel-whats-new" data-xk-section-id="release-notes">
-<summary><h2 class="sec-help">Что нового?</h2></summary>
+<summary><h2 data-xk-help="help-update-panel" class="sec-help">Что нового?</h2></summary>
 <div class="card">
   <p id="panel-release-status" role="status" aria-live="polite" hidden></p>
   <div id="panel-release-history"></div>
@@ -16298,7 +16376,7 @@ Use this token to access the HTTP API:
 </details>
 
 <details class="section-collapsible">
-<summary><h2 class="sec-help">❓ Помощь <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— как тут всё устроено и работает</span></h2></summary>
+<summary><h2 data-xk-help="help-first-steps" class="sec-help">❓ Помощь <span style="font-weight:400; color:#888; font-size:0.7em; margin-left:6px;">— как тут всё устроено и работает</span></h2></summary>
 <div class="card">
   <p class="subtitle" style="margin-top: 0;">
     Подробное описание всего что есть в этой панели + примеры use-case'ов в конце.
@@ -16405,19 +16483,20 @@ Use this token to access the HTTP API:
       Дефолт — <code>vless-reality</code> (собственный VPN-сервер). Watchdog раз в минуту пингует его через <code>https://&lt;your-vpn-domain&gt;:8444/</code>.
       Если 2 пинга подряд провалились → переключается на FAILOVER. Если потом 3 пинга подряд успешны → возвращается обратно.</p>
 
-      <h4>🟡 FAILOVER — резервный канал</h4>
+      <h4 id="help-failover">🟡 FAILOVER — резервный канал</h4>
       <p>Это <strong>цепочка</strong> резервных каналов (см. подраздел ⛓️ «Цепочка резерва (FAILOVER)» внизу страницы) — watchdog при падении PRIMARY перебирает их сверху вниз и переключается на <strong>первый живой</strong>. В dropdown'е показан только <strong>головной</strong> канал цепочки (он первый в списке).</p>
 
-      <h4>🤖 AI-sticky outbound</h4>
+      <h4 id="help-ai-channel">Как работает общий канал AI</h4>
       <p>Sticky-канал именно для AI-сайтов из списка <code>📦 Список AI-доменов</code>. <strong>Независим</strong> от PRIMARY/FAILOVER — даже если default переключился, AI всё равно идёт через выбранный канал.</p>
-      <p>Зачем: AI-сервисы (Anthropic, OpenAI, Gemini) <strong>геоблокируют российские IP</strong> — ответ 403/region-denied. Поэтому выбирать EU-канал (Германия, Нидерланды, Финляндия). НЕ выбирать канал с бейджем <strong>🛡️ Обход</strong> или <strong>📺 Ютуб</strong> — это RU-exit, AI заблокирует. В dropdown'е такие подсвечены коричневым с предупреждением.</p>
-      <p><strong>Kill-switch (рекомендуется включённым)</strong>: когда AI-канал упал и цепочка резерва (см. ниже) пуста или тоже молчит — AI-домены идут в <code>block</code> (drop), а не через PRIMARY. Это защита от засветки российского IP в Anthropic/OpenAI: после такого аккаунт могут заблокировать.</p>
+      <p>Доступ зависит от правил сервиса, региона выхода и состояния аккаунта. При отказе можно проверить назначенный выход, TLS с устройства и доступность для аккаунта в «Доступ и маршруты AI».</p>
+      <p>При включенной блокировке AI-домены останавливаются, если основной и все резервные выходы канала недоступны.</p>
 
-      <h4>📺 YouTube-sticky outbound</h4>
+            <p>Если другой выход нужен только Antigravity на одном компьютере, используется <a href="#help-ai-assign" onclick="openHelpAnchor('help-ai-assign'); return false;">отдельное правило по IPv4</a>.</p>
+
+<h4 id="help-youtube-channel">Канал YouTube</h4>
       <p>Sticky-канал для YouTube/Google-видео из списка <code>📺 Список YouTube-доменов</code>. Аналог AI-sticky. <em>(Instagram/Telegram/Twitter/Discord сюда НЕ кладём — они в отдельном канале «Зарубежные сервисы» ниже.)</em></p>
-      <p>Зачем: при просмотре YouTube через EU/US-VPN — <strong>лезет реклама</strong> (Google показывает по geo-IP) и видео могут тротлить. Если же канал — <strong>RU-exit</strong> (через российский IP), рекламы меньше и троттлинга нет (специфика политики Google для RU-аудитории). Поэтому выбирать канал с бейджем <strong>📺 Ютуб</strong> в dropdown'е (это RU-exit без anti-DPI маскировки).</p>
-      <p><strong>Kill-switch выключен по умолчанию</strong> — если YT-канал и его цепочка резерва (см. ниже) молчат, YouTube идёт через PRIMARY (с рекламой, но работает).</p>
-
+      <p>Отдельный выход полезен, если воспроизведение видео через основной канал работает нестабильно. Сравнить подключение можно по фактическому воспроизведению на нужном устройстве.</p>
+      <p>При выключенной блокировке трафик переходит на основной выход, если канал YouTube и его резервы недоступны.</p>
 
       <h4>⛓️ Цепочка резерва у каналов AI, YouTube и «Зарубежных сервисов»</h4>
       <p>У каналов AI, YouTube и «Зарубежные сервисы» есть <strong>собственная цепочка резерва</strong> — отдельная от цепочки PRIMARY/FAILOVER. Настраивается в карточке канала: <strong>⛓️ Цепочка резерва</strong>.</p>
@@ -16480,7 +16559,7 @@ Use this token to access the HTTP API:
 
       <h4>Домены .ru через VPN</h4>
       <p>Открыть <a href="#ru-vpn-exceptions" onclick="openHelpAnchor('ru-vpn-exceptions'); return false;">Домены .ru через VPN</a>. Пресет <b>Пикабу</b> заполняет список. Для нового списка включены поддомены, поэтому достаточно <code>pikabu.ru</code>. При отключенном флажке пресет добавляет отдельные адреса. Выбрать основной выход, при необходимости настроить резерв и нажать <b>Сохранить исключения</b>. Ход и результат видны рядом с кнопкой.</p>
-      <h4>Telegram на отдельных устройствах</h4>
+      <h4 id="help-telegram-devices" data-search-keywords="как настроить правила телеграм для устройств">Telegram на отдельных устройствах</h4>
       <p>В разделе <a href="#client-service-routes" onclick="openHelpAnchor('client-service-routes'); return false;">Правила Telegram для устройств</a> выбрать устройство с IPv4 и выход gRPC, затем нажать <b>Сохранить правило</b>. Оно применяется к соединениям TCP с адресами Telegram с этого устройства. В подразделе <b>Автодобавление</b> можно выбрать выход для устройств с закрепленным IPv4 и сохранить настройку. Отключение также сохраняется в ручном снимке панели.</p>
       <h4>После сохранения</h4>
       <p>Watchdog подхватит новый список <strong>в течение 1 минуты</strong> (на следующем тике cron). Чтобы применить <strong>сразу</strong> — нажать кнопку <strong>🔄 AUTO</strong> в подразделе «⚡ Принудительно переключить watchdog».</p>
@@ -16543,6 +16622,70 @@ Use this token to access the HTTP API:
         <li><strong>🌍 GeoIP-категории</strong> — IP-диапазоны из geoip.dat. Срабатывает <strong>по IP</strong> (DNS не нужен — для приложений которые коннектятся напрямую).</li>
       </ul>
       <p>Все три работают <strong>одновременно</strong> и независимо. Можно использовать только нужные.</p>
+    </div>
+  </details>
+
+  <details class="help-section" id="help-ai-device">
+    <summary data-search-keywords="AI Antigravity Google IPv6 выход для компьютера подписка TLS 403">Подписка и отдельный выход для Antigravity</summary>
+    <div class="help-body">
+      <h4 id="help-ai-recovery" data-search-keywords="как все восстановить если сгорел компьютер сломался роутер чистая панель резервная копия без бэкапа восстановить AI без бэкапа восстановить AI с нуля восстановить настройки после потери ПК">Как восстановить AI и панель</h4>
+      <p>Для восстановления нужны установочный архив панели, доступ к Keenetic, действующая ссылка подписки и, если она есть, резервная копия настроек. Ссылку и резервную копию следует хранить в закрытом месте на другом носителе. Они могут содержать ключи доступа. Инструкция для чтения до установки входит в комплект как <code>docs/ANTIGRAVITY.md</code>.</p>
+      <ol>
+        <li><strong>Новый компьютер, прежний Keenetic.</strong> Пройти <a href="#help-install-panel" onclick="openHelpAnchor('help-install-panel'); return false;">установку панели на Windows</a> и подключиться к прежнему роутеру. Выходы и назначения хранятся на Keenetic. Достаточно сверить их в панели.</li>
+        <li><strong>Новый или сброшенный Keenetic с копией.</strong> Пройти <a href="#help-install-xkeen" onclick="openHelpAnchor('help-install-xkeen'); return false;">установку XKeen на роутер</a>. В разделе <a href="#help-backup" onclick="openHelpAnchor('help-backup'); return false;">Бэкап и восстановление</a> загрузить проверенный JSON. После восстановления сверить IPv4 компьютера и действительность выхода. При изменении адреса назначить выход новому адресу и снять прежнее назначение.</li>
+        <li><strong>Новый или сброшенный Keenetic без копии.</strong> После установки XKeen импортировать действующую подписку и заново назначить нужные выходы и правила через панель. Для Antigravity достаточно шагов ниже. Если сервер или подписка тоже потеряны, потребуется действующий профиль от провайдера либо восстановление своего сервера из его отдельного резерва.</li>
+      </ol>
+      <h4 id="help-ai-import" data-search-keywords="как добавить свою подписку собственная подписка вставить ссылку VLESS gRPC TLS импортировать сервер пустая панель">Импорт своей подписки</h4>
+      <ol>
+        <li>Открыть <a href="#sub-url" onclick="openHelpAnchor('sub-url'); return false;">Обновить из подписки</a>, вставить URL провайдера и выбрать <strong>Предпросмотр</strong>. Предпросмотр показывает выходы до применения.</li>
+        <li>Отметить нужный выход и нажать <strong>Добавить выбранные</strong>. Для импорта всех новых выходов достаточно включить <strong>Добавить новые</strong> и нажать <strong>Скачать и обновить</strong>.</li>
+        <li>В списке выхода для Antigravity доступны профили <strong>VLESS с gRPC и TLS</strong>. IPv6 на стороне сервера подтверждается у провайдера или замером на своем сервере. Если подписка не открывается в панели либо не содержит нужного транспорта, можно запросить подходящую подписку или импортировать отдельную VLESS-ссылку через <a href="#payload" onclick="openHelpAnchor('payload'); return false;">Добавить новый outbound</a>.</li>
+      </ol>
+      <h4 id="help-ai-assign" data-search-keywords="как настроить AI на одном ПК выбрать подключение для компьютера Antigravity Антигравити назначить выход закрепить IPv4">Назначение выхода одному ПК</h4>
+      <p>Общий AI-выход обслуживает домены из списка AI. Отдельное правило Antigravity имеет приоритет для одного локального IPv4 и трех API на TCP/443. Остальной трафик устройства идет по общим правилам роутера.</p>
+      <ol>
+        <li>В списке устройств Keenetic закрепить за нужным компьютером его локальный IPv4 и включить компьютер в <a href="#help-policy-clients" onclick="openHelpAnchor('help-policy-clients'); return false;">политику XKeen</a>.</li>
+        <li>Открыть <a href="#antigravity-monitor" onclick="openHelpAnchor('antigravity-monitor'); return false;">Каналы → AI → Google Antigravity и Gemini</a> и нажать <strong>Проверить правила Antigravity</strong>. В списке «Компьютер» показаны адреса с отдельным назначением. Для нового устройства нужно ввести IPv4 вручную.</li>
+        <li>Сверить текущий выход, выбрать импортированный профиль и нажать <strong>Применить для этого ПК</strong>. Применение может ненадолго прервать связь через роутер.</li>
+      </ol>
+      <h4 id="help-ai-check" data-search-keywords="как проверить маршрут Antigravity Антигравити проверить работает Antigravity TLS замер фактический маршрут Google Gemini 403 недоступен регион">Проверка правила, соединения и ответа модели</h4>
+      <ol>
+        <li><strong>Правило.</strong> Кнопка <strong>Проверить правила Antigravity</strong> показывает, какое подключение назначено каждому адресу в настройках роутера.</li>
+        <li><strong>Соединение.</strong> В <a href="#ai-access-diagnostics" onclick="openHelpAnchor('ai-access-diagnostics'); return false;">Доступ и маршруты AI</a> открыть <strong>TLS-замер с устройства</strong> и выполнить замер именно на выбранном ПК. Он проверяет соединение с API. Для подтверждения выходного адреса требуется наблюдение на самом сервере. Страница проверки IP в браузере может идти по другому правилу.</li>
+        <li><strong>Аккаунт.</strong> Отправить короткий запрос в Antigravity на выбранном ПК. Ответ проверяет доступ модели для этого аккаунта. При HTTP 403 в диагностике выбрать сообщение, которое показало приложение, и сверить официальный список регионов и статус сервиса.</li>
+      </ol>
+      <h4 id="help-ai-remove" data-search-keywords="как снять правило Antigravity удалить отдельный выход отменить назначение вернуть общий AI откат">Снятие отдельного правила</h4>
+      <p>Выбрать нужный компьютер, сверить адрес и нажать <strong>Снять для этого ПК</strong>. Этот компьютер вернется к общим правилам, а импортированный профиль останется в списке выходов. Перед удалением используемого профиля следует сменить или снять назначение. Повторная проверка покажет назначения остальных компьютеров.</p>
+    </div>
+  </details>
+
+  <details class="help-section" id="help-settings-purpose">
+    <summary data-search-keywords="что где зачем меню разделы назначение настроек">Что делают разделы панели</summary>
+    <div class="help-body">
+      <h4 id="help-first-steps" data-search-keywords="первый запуск с чего начать новая панель">Первый запуск и повторная настройка</h4>
+      <p>Раздел <a href="#getting-started" onclick="openHelpAnchor('getting-started'); return false;">С чего начать</a> показывает порядок работы: проверка связи с роутером, импорт подключений и назначение выходов сервисам. Если часть уже настроена, можно сразу открыть нужный шаг. При восстановлении подходит <a href="#help-ai-recovery" onclick="openHelpAnchor('help-ai-recovery'); return false;">инструкция с резервной копией и без нее</a>.</p>
+      <h4 id="help-domain-ru" data-search-keywords="домены ру через vpn исключения рунет">Домены .ru через VPN</h4>
+      <p>Для перечисленных доменов применяется отдельный выход. Список подходит, если один сайт нужен через VPN, а остальные сайты .ru используют обычные правила. Флажок поддоменов расширяет совпадение на имена внутри домена. После сохранения стоит проверить, какой выход показан в статусе этого канала.</p>
+      <h4 id="help-channel-ipv6" data-search-keywords="ipv6 через vpn зачем выбрать выход проверить ip">Канал «Через IPv6»</h4>
+      <p>В канал можно направить домены из списка, для которых нужен отдельный маршрут. Для прямого выхода требуется рабочий IPv6 на роутере. Через VPN доступ по IPv6 зависит от возможностей сервера и его конфигурации. Проверка правила показывает выбранный выход, а проверка с устройства показывает результат соединения.</p>
+      <h4 id="help-route-direct" data-search-keywords="напрямую без vpn direct исключение домена">Напрямую</h4>
+      <p>Совпавшие домены и IP отправляются напрямую через провайдера. Раздел подходит для адресов, которым нужен обычный доступ. Домены и IP задаются разными списками. Для проверки полезно открыть сайт с устройства в политике XKeen.</p>
+      <h4 id="help-route-block" data-search-keywords="блокировать домен IP block запрет">Блокировать</h4>
+      <p>Совпавший трафик блокируется на роутере. Правило помогает ограничить обращения к заданным доменам или диапазонам IP. После изменения следует проверить совпадение на устройстве в политике XKeen. Для отката достаточно убрать соответствующую запись и сохранить список.</p>
+      <h4 id="help-base-rules" data-search-keywords="базовые правила маршрутизации порядок почему сработало">Базовые правила маршрутизации</h4>
+      <p>В этом разделе виден порядок основных правил Xray. Применяется первое подходящее правило. Устройство, домен, сеть или порт могут ограничивать совпадение. Этот экран показывает действующую конфигурацию. Изменения вносятся в соответствующем канале или списке.</p>
+      <h4 id="help-watchdog-log" data-search-keywords="журнал лог watchdog переключения отказ">Лог watchdog</h4>
+      <p>Журнал показывает результаты проверок, время переключений между выходами и итог применения настроек. При проблеме полезно сверить время события с активным каналом и причинами отказа над ним. Подробнее в <a href="#help-watchdog" onclick="openHelpAnchor('help-watchdog'); return false;">справке о watchdog</a>.</p>
+      <h4 id="help-router-maintenance" data-search-keywords="управление XKeen статус перезапуск обновления геобазы">Управление XKeen</h4>
+      <p>Здесь проверяется состояние XKeen и запускаются обслуживание, обновление геобаз и перезапуск. Перезапуск может кратковременно прервать соединения. Для исправления конкретной ошибки сначала стоит запустить диагностику, а для обновления геосписков открыть <a href="#help-v2fly-geoip" onclick="openHelpAnchor('help-v2fly-geoip'); return false;">справку о геофайлах</a>.</p>
+      <h4 id="help-xray-alerts" data-search-keywords="алерты уведомления xray browser браузер Windows toast индикатор">Алерты при остановке Xray</h4>
+      <p>Раздел управляет способом показать сбой. Индикатор виден в панели, браузерные уведомления зависят от разрешения браузера, уведомления Windows требуют установленного компонента. Отдельный <a href="#help-tg-alerts" onclick="openHelpAnchor('help-tg-alerts'); return false;">Telegram-бот</a> настраивается в собственной карточке.</p>
+      <h4 id="help-router-diagnostics" data-search-keywords="починить не работает xkeen диагностика восстановить проверка сайта">Восстановление и диагностика</h4>
+      <p>Диагностика проверяет доступность роутера, состояние ядра и конфигурацию. Результат подсказывает, какой шаг выполнить дальше. Перед исправлением следует прочитать, что именно будет изменено. Если проблема появилась после изменения маршрутов, можно вернуться к <a href="#help-backup" onclick="openHelpAnchor('help-backup'); return false;">проверенной резервной копии</a>.</p>
+      <h4 id="help-site-diagnose" data-search-keywords="почему не работает сайт домен DNS tls сайт не открывается">Почему не работает сайт</h4>
+      <p>Проверка сайта помогает найти этап сбоя: разрешение имени, соединение или ответ сайта. Результат с компьютера панели и результат с нужного клиентского устройства могут отличаться. Для проверки настройки маршрута следует повторить наблюдение на устройстве, где возникла ошибка.</p>
+      <h4 id="help-ip-sync" data-search-keywords="синхронизация ip адреса серверов изменение ip петля">Синхронизация IP серверов</h4>
+      <p>Панель сверяет адреса серверов из настроенных подключений со списком исключений в шаблоне маршрутизации. Такой список помогает направить соединения к самим серверам мимо перехвата. Раздел показывает, какие адреса добавлены или убраны после изменения подключений.</p>
     </div>
   </details>
 
@@ -16674,7 +16817,7 @@ Use this token to access the HTTP API:
           </ul>
 
           <h4 style="margin: 12px 0 6px;">Опционально: AI-канал (Claude / ChatGPT)</h4>
-          <p>Для AI-сервисов (OpenAI/Anthropic/Gemini) — те же шаги для <strong>«🤖 AI-sticky outbound»</strong> в той же секции. Выбрать <strong>EU/US-канал</strong> (RU-IP они банят аккаунты). Включить <strong>kill-switch AI</strong> (галочка «Блокировать если канал упал») — чтобы при падении канала RU-IP не засветился в Anthropic. См. подсекцию «📡 4 канала» выше.</p>
+          <p>Для AI-сервисов (OpenAI/Anthropic/Gemini) — те же шаги для <strong>«🤖 AI-sticky outbound»</strong> в той же секции. Выбрать выход с учетом официальной доступности сервиса. Флажок «Блокировать если канал упал» останавливает запросы, когда выбранный выход и его резервы недоступны.</p>
 
           <h4 style="margin: 12px 0 6px;">Что НЕ нужно делать в этом сценарии</h4>
           <ul>
@@ -17002,7 +17145,7 @@ another-server.io   # ✏️</pre>
       <ul>
         <li><strong>➕ Добавлять новые</strong> — outbound'ы, которые есть в подписке, но нет на роутере (по умолчанию вкл)</li>
         <li><strong>🗑 Удалять отсутствующие</strong> — если провайдер убрал сервер, удалить и на роутере (потенциально опасно — выкл по умолчанию). Сверка по <code>meta.sub_url</code>: outbound'ы соседних подписок и импортированные вручную (без записанного <code>sub_url</code>) <strong>не трогаются</strong> — нет шанса случайно снести outbound'ы другого провайдера, обновляя подписку первого. Поведение для тех что попали в orphan'ы — см. бейджи ниже.</li>
-        <li><strong>📅 Автоматически обновлять дату истечения</strong> — если провайдер шлёт header <code>Subscription-Userinfo: expire=&lt;ts&gt;</code> (Provider B умеет, Provider A нет)</li>
+        <li><strong>📅 Автоматически обновлять дату истечения</strong> — если провайдер передает дату в заголовке <code>Subscription-Userinfo</code>.</li>
       </ul>
 
       <h4>Бейджи в превью — что они значат</h4>
@@ -17075,7 +17218,7 @@ another-server.io   # ✏️</pre>
       <p>Определить точную модель и ревизию роутера по маркировке KN. В руководстве этой модели проверить поддержку OPKG, нужный накопитель, файловую систему и архитектуру архива Entware. Для установки на USB подготовить пустой накопитель ext4. Форматирование удаляет содержимое. Установить компоненты поддержки OPKG и файловой системы, поместить архив Entware для своей модели в папку <code>install</code> и выбрать накопитель в настройках OPKG. Дождаться завершения в системном журнале Keenetic. <a href="https://support.keenetic.com/titan/kn-1811/en/20980.html" target="_blank" rel="noopener noreferrer">Руководство Keenetic с выбором модели</a>.</p>
       <h4>2. Установить XKeen и подготовить SSH</h4>
       <p>По <a href="https://github.com/Corvus-Malus/XKeen" target="_blank" rel="noopener noreferrer">инструкции XKeen</a> установить XKeen с ядром <b>Xray</b>, конфигурациями и геобазами для своей модели. Проверить работу Entware и вход по SSH. Создать пару ключей на ПК, установить на роутер публичную часть для пользователя Entware. Закрытый ключ остается на ПК. <a href="#ssh-key-guide" onclick="openHelpAnchor('ssh-key-guide'); return false;">Как получить SSH-ключ и записать его на роутер</a>.</p>
-      <h4>3. Подключить панель</h4>
+      <h4 id="help-router-setup">3. Подключить панель</h4>
       <p>Открыть <a href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;">Подключение к роутеру</a>. Указать адрес роутера, порт SSH Entware, пользователя и путь к закрытому ключу. Нажать <b>Проверить связь</b>, затем <b>Сохранить</b>. Если проверка связи не удалась, сверить эти четыре поля. Для нового ПК с уже настроенным роутером достаточно этого шага и проверки существующих каналов.</p>
       <h4>4. Развернуть структуру на чистом XKeen</h4>
       <p>В подключении нажать <a href="#btn-bootstrap-preview" onclick="openHelpAnchor('btn-bootstrap-preview'); return false;">Показать план развертывания</a>. Проверить результат предварительной проверки и список изменений. Оставить выключенным <b>Перезаписать существующие файлы</b>. В плане есть сторож, шаблон маршрутов, базовые выходы direct и block для пустого списка, расписание и защита политики. Установка <code>tcpdump</code> из Entware необязательна.</p>
@@ -17103,6 +17246,7 @@ another-server.io   # ✏️</pre>
   </details>
   <details class="help-section" id="help-backup">
     <summary>💾 Бэкап и восстановление</summary>
+    <p>Отдельная инструкция описывает <a href="#help-ai-recovery" onclick="openHelpAnchor('help-ai-recovery'); return false;">восстановление после потери ПК или роутера с копией и без нее</a>.</p>
     <div class="help-body">
       <p>В разделе <b>Бэкап и восстановление</b> кнопка <b>Сохранить snapshot на диск</b> сохраняет ручной снимок в папке backups панели. <b>Скачать в Downloads</b> передает снимок браузеру.</p>
       <p>Ручной снимок включает файлы конфигурации XKeen, правила Telegram для устройств и выход для автодобавления, в том числе состояние «Выключено». Старый снимок без этой настройки сохраняет текущее значение автодобавления. Снимок может содержать ключи доступа и ссылки подписок. Хранить его в закрытом месте.</p>
@@ -17151,6 +17295,15 @@ another-server.io   # ✏️</pre>
   <details class="help-section" id="help-wg-client">
     <summary>🌐 Удалённый клиент через туннель (WireGuard → анти-DPI)</summary>
     <div class="help-body">
+      <h4 id="help-wg-issue">Выдать доступ WireGuard</h4>
+      <p>Панель подготавливает профиль подключения. Перед выдачей следует проверить выбранный режим выхода и доступ к локальной сети. Файл клиента и QR содержат ключ, поэтому их следует передавать владельцу подключения по защищенному каналу.</p>
+      <h4 id="help-wg-grants">Выданные доступы</h4>
+      <p>Список показывает подключения, созданные через панель. Здесь можно сверить режим и наличие подключения на роутере, повторно получить профиль или отозвать уже выданный доступ.</p>
+      <h4 id="help-wg-live">Подключения на роутере</h4>
+      <p>Этот экран показывает интерфейсы WireGuard на Keenetic. Он помогает проверить конфигурацию подключения, режим выхода и доступ к локальной сети, в том числе для интерфейсов, созданных на самом роутере.</p>
+      <h4 id="help-wg-manual">Файл .conf для существующего подключения</h4>
+      <p>Этот режим подходит, если интерфейс уже создан и нужно подготовить файл для клиента. Важны адрес и порт сервера, правильная пара ключей и сеть в AllowedIPs. После импорта следует проверить, что клиент установил туннель и доступен нужный ресурс.</p>
+
       <p><strong>Что это.</strong> Настройка удалённой Windows-машины так, чтобы её трафик уходил в этот домашний роутер по WireGuard, а тут — в анти-DPI-выход (xray/XKeen → зарубежный сервер). Выбор выхода и обход DPI делает домашняя сторона; задача клиента — лишь доставить пакеты сюда.</p>
       <div style="background:#e7f5ff; border-left:3px solid #3498db; padding:8px 11px; margin:8px 0; font-size:0.92em;">
         💡 Доступ проще всего выдать в разделе «🐉 Подключение клиентов WireGuard» → <strong>«➕ Выдать доступ»</strong>: панель сама создаст подключение на роутере, правила и NAT и отдаст готовый <code>.conf</code> / QR. Эта справка — про то, что нужно донастроить на самой удалённой машине (IPv6, watchdog), и пояснения к каждому полю.
@@ -18304,7 +18457,7 @@ function chainRender(kind) {
     } else if (info.ru_wd && kind === 'foreign') {
       notes.push('⚠️ российский узел: сервисы, заблокированные в РФ, через него не откроются');
     } else if (info.ru_wd && kind === 'ai') {
-      notes.push('⚠️ российский узел в AI-цепочке: Anthropic и OpenAI блокируют аккаунты за RU-адрес');
+      notes.push('⚠️ Узел обозначен как российский. Стоит проверить доступность нужного AI-сервиса.');
     } else if (info.ru_look && kind === 'ai') {
       notes.push('⚠️ название выглядит российским, но фильтр ищет RU / Россия / Russia / RU-флаг в теге — этот канал в цепочку пройдёт');
     }
@@ -20452,13 +20605,40 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 let lastAntigravityDiagnosticAt = 0;
+let antigravityDevices = null;
+let antigravityBusy = false;
+let antigravityRead = 0;
+
+function pickAntigravityDevice(address) {
+  document.getElementById('antigravity-client-address').value = address;
+  showAntigravityDevice(true);
+}
+
+function showAntigravityDevice(selectExit) {
+  const address = document.getElementById('antigravity-client-address').value.trim();
+  const rows = (antigravityDevices || []).filter(row => row.address === address);
+  const existing = rows.length === 1 ? rows[0].exit : '';
+  const picker = document.getElementById('antigravity-device');
+  picker.value = rows.length ? address : '';
+  const exits = document.getElementById('antigravity-exit');
+  if (selectExit) exits.value = Array.from(exits.options).some(o => o.value === existing) ? existing : '';
+  const label = document.getElementById('antigravity-current-exit');
+  label.textContent = !address ? '' : rows.length > 1 ? 'Для этого IPv4 найдено несколько правил.'
+    : existing ? 'Текущий выход для ' + address + ' → ' + existing
+    : antigravityDevices ? 'Отдельное правило для ' + address + ' еще не настроено.' : '';
+  const disabled = !antigravityDevices || antigravityBusy || rows.length > 1 || !address;
+  document.getElementById('antigravity-save').disabled = disabled || !exits.value;
+  document.getElementById('antigravity-remove').disabled = disabled || !existing;
+}
 
 async function checkAntigravityRoutes() {
+  const read = ++antigravityRead;
   const box = document.getElementById('antigravity-route-status');
   box.textContent = 'Читаю действующий конфиг XKeen…';
   try {
     const response = await fetch('/api/xkeen/antigravity-diagnostics');
     const data = await response.json();
+    if (read !== antigravityRead) return;
     if (!response.ok || !data.ok) throw new Error('router unavailable');
     box.replaceChildren();
     for (const entry of data.domains) {
@@ -20466,7 +20646,7 @@ async function checkAntigravityRoutes() {
       const labels = entry.rules.map(rule => {
         if (!rule.outbound) return 'правило без отдельного выхода';
         if (!rule.exists) return rule.outbound + ' (выход отсутствует)';
-        return rule.outbound + (rule.scoped ? ' (для выбранных устройств)' : '');
+        return rule.outbound + (rule.scoped ? ' (' + (rule.sources || []).join(', ') + ')' : '');
       });
       row.textContent = entry.host + ' → ' + (labels.join(', ') || 'нет явного доменного правила');
       box.append(row);
@@ -20474,15 +20654,22 @@ async function checkAntigravityRoutes() {
 
     const exits = document.getElementById('antigravity-exit');
     if (exits) {
-      const current = exits.value;
       exits.replaceChildren(new Option('Выбрать профиль', ''));
       for (const tag of data.eligible_exits || []) exits.add(new Option(tag, tag));
-      if ((data.eligible_exits || []).includes(current)) exits.value = current;
+      exits.onchange = () => showAntigravityDevice(false);
     }
+    antigravityDevices = data.devices;
+    const devices = document.getElementById('antigravity-device');
+    devices.replaceChildren(new Option('Новый компьютер', ''));
+    for (const row of antigravityDevices) devices.add(new Option(row.address + ' → ' + row.exit, row.address));
+    showAntigravityDevice(true);
     const note = document.createElement('p');
     note.textContent = 'Фактический IPv6-выход проверяется отдельным TLS-замером. Доступ определяет Google.';
     box.append(note);
   } catch {
+    if (read !== antigravityRead) return;
+    antigravityDevices = null;
+    showAntigravityDevice(false);
     box.textContent = 'Не удалось прочитать действующие правила XKeen.';
   }
 }
@@ -20491,19 +20678,25 @@ async function saveAntigravityRule(action) {
   const box = document.getElementById('antigravity-apply-status');
   const address = document.getElementById('antigravity-client-address').value.trim();
   const exit = document.getElementById('antigravity-exit').value;
-  if (action === 'save' && (!address || !exit)) {
+  if (antigravityBusy || !antigravityDevices) return;
+  if (!address || (action === 'save' && !exit)) {
     box.textContent = 'Указать IPv4 компьютера и выбрать выход.';
     return;
   }
-  if (!confirm('XKeen может перезапуститься. Продолжай, если текущий сеанс не зависит от него.')) return;
+  const current = antigravityDevices.find(row => row.address === address);
+  const change = action === 'remove' ? 'Снять правило для ' + address + '?' : 'Назначить ' + exit + ' для ' + address + '?';
+  if (!confirm(change + '\nXKeen может перезапуститься. Продолжай, если текущий сеанс идет другим маршрутом.')) return;
+  antigravityBusy = true;
+  showAntigravityDevice(false);
   box.textContent = 'Применяю отдельное правило…';
   try {
     const response = await fetch('/api/xkeen/antigravity-rule', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action, address, exit})
+      body: JSON.stringify({action, address, exit, expected_exit: current ? current.exit : ''})
     });
     const data = await response.json();
     if (data.pending) {
+      antigravityDevices = null;
       box.textContent = 'Сторож еще применяет правило. Перед повтором проверить журнал XKeen.';
       return;
     }
@@ -20511,10 +20704,14 @@ async function saveAntigravityRule(action) {
       box.textContent = data.error || 'Правило не применилось.';
       return;
     }
-    box.textContent = action === 'save' ? 'Отдельное правило сохранено.' : 'Отдельное правило снято.';
-    checkAntigravityRoutes();
+    box.textContent = action === 'save' ? 'Сохранено для ' + address + ' → ' + exit : 'Снято для ' + address;
+    await checkAntigravityRoutes();
   } catch {
     box.textContent = 'Ответ панели не получен. Перед повтором проверить состояние правила.';
+    antigravityDevices = null;
+  } finally {
+    antigravityBusy = false;
+    showAntigravityDevice(false);
   }
 }
 
@@ -23741,7 +23938,12 @@ async function makeSiteReachable(btn) {
 
     function showPage(i){
       main.querySelectorAll('.xk-page').forEach(p => { p.style.display = (p.dataset.page == i) ? '' : 'none'; });
-      aside.querySelectorAll('.xk-nav-item, .xk-sub-item').forEach(n => n.classList.toggle('active', n.dataset.page == i));
+      aside.querySelectorAll('.xk-nav-item, .xk-sub-item').forEach(n => {
+        const active = n.dataset.page == i;
+        n.classList.toggle('active', active);
+        if (active) n.setAttribute('aria-current', 'page');
+        else n.removeAttribute('aria-current');
+      });
       const pg = main.querySelector('.xk-page[data-page="' + i + '"]');
       if (pg) pg.querySelectorAll('details.section-collapsible, details.help-section, :scope > details').forEach(d => { d.open = true; });
       subSubTargets.forEach(s => { if (s.page == i) { try { s.el.open = true; } catch(e){} } });
@@ -23762,7 +23964,9 @@ async function makeSiteReachable(btn) {
     // Категория РАЗДЕЛА (4 группы). Подпункты AI/YouTube/… вложены в свой раздел, не в категорию.
     const catFor = (title) => {
       const t = title.toLowerCase();
-      if (/основн|резерв|цепочк|failover|outbound|подписк|добав/.test(t)) return 'Каналы';
+      if (t === 'с чего начать') return 'Начало';
+      if (/outbound|подписк/.test(t)) return 'Подключения';
+      if (/основн|резерв|цепочк|failover/.test(t)) return 'Каналы';
       if (/бэкап|роутер|управление xkeen|удал[её]нн|wireguard|kill-switch/.test(t)) return 'Обслуживание';
       if (/алерт|восстановлен|диагност|telegram/.test(t)) return 'Диагностика';
       if (/помощь|что нового/.test(t)) return 'Помощь';
@@ -23771,6 +23975,29 @@ async function makeSiteReachable(btn) {
 
     // Страницы: раздел → базовая страница; каждый data-xk-sub блок ВЫРЕЗАЕТСЯ в свою страницу-подпункт.
     const items = [];  // верхнеуровневые разделы: {title, cat, idx, subs:[{title, idx}]}
+    function addContextHelp(page, target, label) {
+      if (!target || page.querySelector('.xk-context-help')) return;
+      const topic = document.getElementById(target);
+      if (!topic) return;
+      const row = document.createElement('div');
+      row.className = 'xk-context-help';
+      const link = document.createElement('a');
+      link.className = 'btn btn-sm btn-secondary';
+      link.href = '#' + target;
+      link.textContent = 'Помощь';
+      link.setAttribute('aria-label', 'Помощь: ' + label);
+      link.addEventListener('click', event => {
+        event.preventDefault();
+        openHelpAnchor(target);
+      });
+      const heading = document.createElement('span');
+      heading.textContent = cleanSum(topic.matches('details') ? topic.querySelector('summary') : topic);
+      row.append(link, heading);
+      const first = page.firstElementChild;
+      if (first?.matches('h2, h3')) first.after(row);
+      else if (first?.matches('details')) first.querySelector('summary')?.after(row);
+      else page.prepend(row);
+    }
     let pi = 0;
     groups.forEach(sec => {
       const base = document.createElement('div'); base.className = 'xk-page';
@@ -23778,6 +24005,8 @@ async function makeSiteReachable(btn) {
       sec.els.forEach(e => base.appendChild(e));
       main.appendChild(base);
       const entry = { title: sec.title, full: sec.full, cat: catFor(sec.title), idx: base.dataset.page, subs: [] };
+      const heading = sec.els[0];
+      const topic = heading.dataset.xkHelp || heading.querySelector('h2[data-xk-help]')?.dataset.xkHelp;
       [...base.querySelectorAll('[data-xk-sub], details.help-section, .card > details:not([data-xk-keep-inline])')].forEach(el => {
         let full = el.getAttribute('data-xk-sub');
         if (!full) { full = cleanSum(el.querySelector('summary')) || 'Тема'; }
@@ -23799,19 +24028,27 @@ async function makeSiteReachable(btn) {
           });
         }
         entry.subs.push(sub);
+        if (!el.matches('details.help-section')) {
+          addContextHelp(sp, el.dataset.xkHelp || topic, label);
+        }
       });
+      addContextHelp(base, topic, sec.title);
       base.querySelectorAll('.row').forEach(r => { if (r.childElementCount === 0) r.remove(); });  // убрать опустевшие ряды
       items.push(entry);
     });
 
     // Навигация: КАТЕГОРИЯ → разделы → (всегда видимые) подпункты. Клик по любому = своя страница.
-    const catOrder = ['Каналы', 'Обслуживание', 'Диагностика', 'Помощь', 'Прочее'];
+    const catOrder = ['Начало', 'Каналы', 'Подключения', 'Обслуживание', 'Диагностика', 'Помощь', 'Прочее'];
     const catIcon = { 'Каналы':'📡', 'Обслуживание':'🛠', 'Диагностика':'🚑', 'Помощь':'❓', 'Прочее':'📋' };
     const mkBtn = (cls, idx, text, full) => {
       const b = document.createElement('button');
       b.type = 'button'; b.className = cls; b.dataset.page = idx; b.textContent = text;
       if (full) b.title = full;  // полное имя в тултипе (видно при наведении, когда ярлык обрезан по ширине)
-      b.addEventListener('click', () => showPage(idx));
+      b.addEventListener('click', () => {
+        showPage(idx);
+        main.scrollTop = 0;
+        window.scrollTo(0, 0);
+      });
       return b;
     };
     const search = document.createElement('input');
@@ -23933,7 +24170,7 @@ async function makeSiteReachable(btn) {
             label.className = 'xk-sr-label';
             const labelText = normalize(hit.label);
             const firstWord = words.find(word => labelText.includes(word));
-            const offset = firstWord ? Math.max(0, labelText.indexOf(firstWord) - 30) : 0;
+            const offset = firstWord && hit.label.length > 85 ? Math.max(0, labelText.indexOf(firstWord) - 30) : 0;
             label.textContent = (offset ? '…' : '') + hit.label.slice(offset);
             const section = document.createElement('span');
             section.className = 'xk-sr-sec';
@@ -23979,7 +24216,7 @@ async function makeSiteReachable(btn) {
       const its = byCat[cat]; if (!its || !its.length) return;
       // Плашка категории — ВСЕГДА, однотипно для всех разделов (включая одиночную «❓ Помощь»,
       // чтобы она не липла к «Диагностике»). «Прочее» пустое, лишних плашек не будет.
-      {
+      if (cat !== 'Начало') {
         const hdr = document.createElement('div'); hdr.className = 'xk-cat';
         hdr.textContent = (catIcon[cat] || '') + ' ' + cat;
         aside.appendChild(hdr);
@@ -24063,7 +24300,7 @@ async function makeSiteReachable(btn) {
       '@keyframes xkHit{0%,40%{background:rgba(92,184,127,0.32);box-shadow:0 0 0 4px rgba(92,184,127,0.25);}100%{background:transparent;box-shadow:none;}}';
     document.head.appendChild(css);
 
-    let start = 0;
+    let start = 'getting-started';
     try {
       const savedPage = localStorage.getItem('xkActivePage');
       if ([...main.children].some(page => page.dataset.page === savedPage)) start = savedPage;

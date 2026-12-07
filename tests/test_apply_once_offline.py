@@ -514,6 +514,8 @@ TARGETS = {"primary_tag": "S3", "ai_tag": "S3", "yt_tag": "", "foreign_tag": "",
            "failover_tag": "S3", "failover_tags": ["S3", "A1", "A2"], "ai_failover_tags": ["A2"],
            "yt_failover_tags": [], "foreign_failover_tags": []}
 SUBS = {URL: {"name": "Prov"}, "pbk1": {"sub_url": URL}, "other": {"name": "Keep"}}
+with open(os.path.join(ROOT, "bootstrap", "05_routing.template.json.cur"), encoding="utf-8") as source:
+    ROUTING_TEMPLATE = source.read()
 calls = {}
 order = []
 REAL_BULK = D.keenetic_remove_outbounds_bulk
@@ -541,6 +543,8 @@ def setup(apply_status="OK", wd_ver=36, fresh_subs=None):
 
     def rf(path, timeout=15):
         order.append("read " + path.rsplit("/", 1)[-1])
+        if path == D.TEMPLATE_REMOTE_PATH:
+            return ROUTING_TEMPLATE
         return json.dumps({"outbounds": OBS})
     D.keenetic_read_file = rf
 

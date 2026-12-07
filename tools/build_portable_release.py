@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -62,6 +63,8 @@ def build_portable(output, temporary, commit):
         "--hidden-import", "psutil", "--hidden-import", "requests", "--hidden-import", "socks",
     ])
     app = dist / "xray-dashboard"
+    shutil.copytree(ROOT / "docs", app / "docs")
+    shutil.copy2(ROOT / "README.md", app / "README.md")
     pyinstaller("dashboard-updater", "dashboard_update.py", "--onefile", app, [])
     release.portable_arch(app / "xray-dashboard.exe")
     release.portable_arch(app / "dashboard-updater.exe")

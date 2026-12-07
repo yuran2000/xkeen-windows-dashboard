@@ -28,6 +28,8 @@ import dashboard as D  # noqa: E402
 
 CUR = os.path.join(ROOT, "bootstrap", "watchdog.sh.cur")
 src = open(CUR, encoding="utf-8", newline="").read()
+with open(os.path.join(ROOT, "bootstrap", "05_routing.template.json.cur"), encoding="utf-8") as source:
+    ROUTING_TEMPLATE = source.read()
 fails = 0
 
 
@@ -208,7 +210,17 @@ OBS = {"outbounds": [{"tag": "S3", "protocol": "vless", "settings": {"vnext": [{
                      {"tag": "direct", "protocol": "freedom"}, {"tag": "block", "protocol": "blackhole"}]}
 TARGETS = {"primary_tag": "S3", "ai_tag": "", "yt_tag": "", "foreign_tag": "", "ipv6_tag": "", "failover_tag": "S3",
            "failover_tags": [], "ai_failover_tags": [], "yt_failover_tags": [], "foreign_failover_tags": []}
-D.keenetic_read_file = lambda path, timeout=15: json.dumps(OBS) if path.endswith("04_outbounds.json") else "{}"
+def read_router_fixture(outbounds, template=ROUTING_TEMPLATE):
+    def read(path, timeout=15):
+        if path == D.TEMPLATE_REMOTE_PATH:
+            return template
+        if path.endswith("04_outbounds.json"):
+            return json.dumps(outbounds)
+        return "{}"
+    return read
+
+
+D.keenetic_read_file = read_router_fixture(OBS)
 D.keenetic_get_watchdog_targets = lambda strict=False: dict(TARGETS)
 COMMITS = []
 
@@ -271,12 +283,22 @@ for url, data in (("/api/xkeen/add", {"payload": VLESS}), ("/api/xkeen/remove", 
     check(f"{url}: applied_once → без второго синка template", resp.get("ok") and not SYNC_CALLS, resp)
     SYNC_CALLS.clear()
 
+protected_template = D._antigravity_template_rule(ROUTING_TEMPLATE, "192.0.2.10", "OLD1", "")
+D.keenetic_read_file = read_router_fixture(OBS, protected_template)
+for url, data in (("/api/xkeen/remove", {"tag": "OLD1"}), ("/api/xkeen/remove-bulk", {"tags": "OLD1"})):
+    COMMITS.clear()
+    SSH_LOG.clear()
+    resp = client.post(url, data=data).get_json()
+    check(f"{url}: назначение Antigravity защищает используемый выход",
+          not resp.get("ok") and "Antigravity" in resp.get("stderr", "") and not COMMITS and not SSH_LOG, resp)
+
 # ---------- 4. «Обновить из подписки» ----------
 SUB = "https://prov.example/sub"
 OBS2 = {"outbounds": [{"tag": "S3", "protocol": "vless", "settings": {"vnext": [{"address": "1.1.1.1", "port": 443}]}},
-                      {"tag": "Gone", "protocol": "vless", "settings": {"vnext": [{"address": "5.5.5.5", "port": 443}]}},
+                      {"tag": "Gone", "protocol": "vless", "settings": {"vnext": [{"address": "5.5.5.5", "port": 443}]},
+                       "streamSettings": {"network": "grpc", "security": "tls"}},
                       {"tag": "direct", "protocol": "freedom"}]}
-D.keenetic_read_file = lambda path, timeout=15: json.dumps(OBS2) if path.endswith("04_outbounds.json") else "{}"
+D.keenetic_read_file = read_router_fixture(OBS2)
 D._fetch_subscription = lambda url: ([VLESS], "", {})
 D.keenetic_read_meta = lambda: {"Gone": {"sub_url": SUB}}
 D.keenetic_write_meta = lambda meta: True
@@ -303,6 +325,18 @@ resp = client.post("/api/xkeen/subscription-sync", data={"url": SUB, "remove_orp
 check("синк подписки: узел исключений .ru защищен",
       not resp.get("ok") and "Исключения .ru" in resp.get("stderr", "") and not COMMITS, resp)
 D.keenetic_get_watchdog_targets = lambda strict=False: dict(T2)
+
+protected_template = D._antigravity_template_rule(ROUTING_TEMPLATE, "192.0.2.10", "Gone", "")
+D.keenetic_read_file = read_router_fixture(OBS2, protected_template)
+resp = client.post("/api/xkeen/subscription-sync", data={"url": SUB, "remove_orphans": "1"}).get_json()
+check("синк подписки: используемый Antigravity выход защищен от удаления",
+      not resp.get("ok") and "Antigravity" in resp.get("stderr", "") and not COMMITS, resp)
+D._fetch_subscription = lambda url: ([VLESS.replace("#NewNode", "#Gone")], "", {})
+resp = client.post("/api/xkeen/subscription-sync", data={"url": SUB}).get_json()
+check("синк подписки: используемый Antigravity выход защищен от смены транспорта",
+      not resp.get("ok") and "Antigravity" in resp.get("stderr", "") and not COMMITS, resp)
+D.keenetic_read_file = read_router_fixture(OBS2)
+D._fetch_subscription = lambda url: ([VLESS], "", {})
 
 # ---------- 5. template с рестартом / restore / структура ----------
 D.keenetic_read_file = lambda path, timeout=15: (json.dumps(OBS) if path.endswith("04_outbounds.json")
