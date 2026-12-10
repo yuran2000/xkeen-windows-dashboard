@@ -2394,25 +2394,37 @@ def keenetic_write_domain_notes(notes_dict):
     return keenetic_ssh(write_cmd, timeout=10)
 
 
-def keenetic_read_sub_meta():
-    """Читает sidecar /opt/etc/xray/subscription_meta.json.
-    Ключи = pbk (Reality publicKey, уникальный идентификатор провайдера).
-    Значения: {note, expires_at (YYYY-MM-DD), updated_at}."""
-    raw = keenetic_read_file(KEENETIC_SUB_META_FILE)
-    if not raw:
-        return {}
+def _read_metadata(path, key):
+    """Пустой словарь означает подтвержденное отсутствие файла или пустой реестр."""
+    raw = keenetic_read_file(path)
+    if raw is None:
+        directory, name = path.rsplit("/", 1)
+        missing = keenetic_ssh(f"cd {directory} && test -x . && test ! -e {name} && test ! -L {name} && echo MISSING")
+        return {} if missing.get("ok") and missing.get("stdout", "").strip() == "MISSING" else None
     try:
-        d = json.loads(raw)
-        return d.get("subs", {}) if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+        records = json.loads(raw)[key]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(records, dict) or not all(isinstance(item, dict) for item in records.values()):
+        return None
+    return records
+
+
+def _write_metadata(path, key, records):
+    text = json.dumps({"version": 1, key: records}, indent=2, ensure_ascii=False)
+    size = len(text.encode("utf-8"))
+    cmd = (f'tmp=$(mktemp {path}.XXXXXX) || exit 1; trap \'rm -f "$tmp"\' EXIT; '
+           f'if test -f {path}; then cp -p {path} "$tmp" || exit 1; fi; '
+           f'cat > "$tmp" && test "$(wc -c < "$tmp")" -eq {size} && mv -f "$tmp" {path}')
+    return keenetic_ssh(cmd, stdin_data=text, timeout=10)["ok"]
+
+
+def keenetic_read_sub_meta():
+    return _read_metadata(KEENETIC_SUB_META_FILE, "subs")
 
 
 def keenetic_write_sub_meta(subs):
-    payload = {"version": 1, "subs": subs}
-    text = json.dumps(payload, indent=2, ensure_ascii=False)
-    r = keenetic_ssh(f"cat > {KEENETIC_SUB_META_FILE}", stdin_data=text, timeout=10)
-    return r["ok"]
+    return _write_metadata(KEENETIC_SUB_META_FILE, "subs", subs)
 
 
 def keenetic_set_sub_meta(pbk, **fields):
@@ -2431,6 +2443,8 @@ def keenetic_set_sub_meta(pbk, **fields):
     if not pbk:
         return {"ok": False, "synced_pbks": []}
     subs = keenetic_read_sub_meta()
+    if subs is None:
+        return {"ok": False, "synced_pbks": [], "error": "Не удалось прочитать сведения о подписках."}
     entry = dict(subs.get(pbk, {}))
     changed = False
     for k, v in fields.items():
@@ -2707,25 +2721,11 @@ def probe_outbounds(outbounds, force=False, max_workers=8):
 
 
 def keenetic_read_meta():
-    """Читает sidecar /opt/etc/xray/outbound_meta.json.
-    Возвращает dict {tag: {provider, sub_name, sub_url, updated_at}}.
-    Файл хранит дружелюбные имена провайдера/подписки для UI — xray его не читает."""
-    raw = keenetic_read_file(KEENETIC_META_FILE)
-    if not raw:
-        return {}
-    try:
-        d = json.loads(raw)
-        return d.get("tags", {}) if isinstance(d, dict) else {}
-    except Exception:
-        return {}
+    return _read_metadata(KEENETIC_META_FILE, "tags")
 
 
 def keenetic_write_meta(meta_tags):
-    """Сериализует и заливает meta-файл на роутер."""
-    payload = {"version": 1, "tags": meta_tags}
-    text = json.dumps(payload, indent=2, ensure_ascii=False)
-    r = keenetic_ssh(f"cat > {KEENETIC_META_FILE}", stdin_data=text, timeout=10)
-    return r["ok"]
+    return _write_metadata(KEENETIC_META_FILE, "tags", meta_tags)
 
 
 def keenetic_set_meta(tag, **fields):
@@ -2733,6 +2733,8 @@ def keenetic_set_meta(tag, **fields):
     if not tag:
         return False
     meta = keenetic_read_meta()
+    if meta is None:
+        return False
     entry = dict(meta.get(tag, {}))
     changed = False
     for k, v in fields.items():
@@ -2757,13 +2759,15 @@ def keenetic_set_meta(tag, **fields):
 def keenetic_remove_meta_entry(tag):
     """Удалить запись meta для tag (вызывать после remove outbound)."""
     meta = keenetic_read_meta()
+    if meta is None:
+        return False
     if tag in meta:
         meta.pop(tag, None)
         return keenetic_write_meta(meta)
     return True
 
 
-def keenetic_get_outbounds():
+def keenetic_get_outbounds(*, require_meta=False):
     """Парсит 04_outbounds.json на роутере. Возвращает list[dict] или None.
     Каждому outbound прицепляются meta-поля (provider/sub_name/sub_url) из
     outbound_meta.json — дружелюбные имена для UI."""
@@ -2774,8 +2778,14 @@ def keenetic_get_outbounds():
         cfg_json = json.loads(_strip_json_comments(raw))
     except Exception:
         return None
-    outbounds = cfg_json.get("outbounds", [])
+    outbounds = cfg_json.get("outbounds") if isinstance(cfg_json, dict) else None
+    if not isinstance(outbounds, list):
+        return None
     meta = keenetic_read_meta()
+    if meta is None:
+        if require_meta:
+            return None
+        meta = {}
     # Аугментируем краткой инфо для UI
     enriched = []
     for o in outbounds:
@@ -4016,13 +4026,15 @@ def _keenetic_remove_subscription_impl(key, dry_run=False):
     key = (key or "").strip()
     if not key:
         return {"ok": False, "stderr": "пустой ключ подписки"}
-    outbounds = keenetic_get_outbounds()
+    outbounds = keenetic_get_outbounds(require_meta=True)
     if outbounds is None:
         return {"ok": False, "stderr": "не удалось прочитать outbound'ы с роутера"}
     targets = keenetic_get_watchdog_targets(strict=True)
     if targets is None:
         return {"ok": False, "stderr": "не удалось прочитать watchdog.config — удаление подписки отменено (защита активных ролей, fail-closed). Повторить позже."}
-    subs = keenetic_read_sub_meta() or {}
+    subs = keenetic_read_sub_meta()
+    if subs is None:
+        return {"ok": False, "stderr": "Не удалось прочитать сведения о подписках."}
     plan = _subscription_removal_plan(key, outbounds, targets, subs)
     if plan["critical"]:
         return {"ok": False, "blocked": True, "protected": plan["critical"],
@@ -4114,9 +4126,11 @@ def _keenetic_remove_subscription_impl(key, dry_run=False):
     removed_meta = []
     if apply_info:
         _fresh = keenetic_read_sub_meta()
-        if _fresh is not None:
-            subs = _fresh
-            plan["meta_keys"] = _subscription_removal_plan(key, [], targets, subs)["meta_keys"]
+        if _fresh is None:
+            return {"ok": True, "removed": removed_outbounds, "removed_meta": [], "meta_write_failed": True,
+                    "stdout": "Серверы удалены, но перечитать сведения о подписках не удалось."}
+        subs = _fresh
+        plan["meta_keys"] = _subscription_removal_plan(key, [], targets, subs)["meta_keys"]
     if plan["meta_keys"]:
         new_subs = {k: v for k, v in subs.items() if k not in set(plan["meta_keys"])}
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -4159,9 +4173,11 @@ def keenetic_find_orphan_sub_meta(outbounds=None, subs=None):
     одного живого vless-outbound'а (накапливаются при смене адреса подписки).
     Возвращает list[{key, name, expires_at, note, kind}]."""
     if outbounds is None:
-        outbounds = keenetic_get_outbounds() or []
+        outbounds = keenetic_get_outbounds(require_meta=True)
     if subs is None:
-        subs = keenetic_read_sub_meta() or {}
+        subs = keenetic_read_sub_meta()
+    if outbounds is None or subs is None:
+        raise ValueError("Не удалось прочитать сведения об узлах или подписках.")
     live_sub_urls = {(o.get("sub_url") or "").strip() for o in outbounds
                      if o.get("protocol") == "vless" and (o.get("sub_url") or "").strip()}
     live_pbks = {o.get("pbk") for o in outbounds
@@ -4191,10 +4207,12 @@ def keenetic_find_orphan_sub_meta(outbounds=None, subs=None):
 def keenetic_purge_orphan_sub_meta(dry_run=False):
     """Удалить ВСЕ осиротевшие записи subscription_meta одной перезаписью (с бэкапом).
     Outbound'ы не трогает (у орфанов их нет). dry_run=True — только вернуть список."""
-    outbounds = keenetic_get_outbounds()
+    outbounds = keenetic_get_outbounds(require_meta=True)
     if outbounds is None:
         return {"ok": False, "stderr": "не удалось прочитать outbound'ы с роутера"}
-    subs = keenetic_read_sub_meta() or {}
+    subs = keenetic_read_sub_meta()
+    if subs is None:
+        return {"ok": False, "stderr": "Не удалось прочитать сведения о подписках."}
     orphans = keenetic_find_orphan_sub_meta(outbounds, subs)
     keys = [o["key"] for o in orphans]
     if dry_run:
@@ -4692,6 +4710,7 @@ def xkeen_page():
     # таймаутах. Welcome-баннер подскажет юзеру что делать.
     # Все поля должны быть заполнены дефолтами т.к. в шаблоне есть `|tojson` filter
     # который падает на jinja Undefined.
+    outbounds_read_ok = False
     if not is_keenetic_reachable():
         _router_reachable = False   # для баннера GeoIP: «роутер недоступен», а не «не прочитался»
         outbounds = []
@@ -4765,7 +4784,9 @@ def xkeen_page():
         }
     else:
         _router_reachable = True
-        outbounds = keenetic_get_outbounds() or []
+        fetched_outbounds = keenetic_get_outbounds()
+        outbounds_read_ok = fetched_outbounds is not None
+        outbounds = fetched_outbounds or []
         routing = keenetic_get_routing_active() or {}
         # targets — ПЕРЕД watchdog: карантин возврата (DEEP_RETURN_HOLD) нужен для расчёта
         # остатка карантина в watchdog.deep без второго чтения config.
@@ -5000,7 +5021,7 @@ def xkeen_page():
             return f"Reality {pbk[:8]}…"
         return "Без имени"
 
-    sub_meta_all = keenetic_read_sub_meta() if _router_reachable else {}
+    sub_meta_all = (keenetic_read_sub_meta() or {}) if _router_reachable else {}
     today_iso = datetime.now().strftime("%Y-%m-%d")
     def _days_until(date_str):
         try:
@@ -5303,6 +5324,7 @@ def xkeen_page():
         username=session.get("username", "?"),
         keenetic_settings=get_keenetic_settings_merged(),
         is_first_run=is_first_run,
+        outbounds_read_ok=outbounds_read_ok,
         is_client_only=is_client_only,
         dashboard_version=_VERSION_FALLBACK,
         domain_notes_json=json.dumps(domain_notes, ensure_ascii=False),  # v1.7.0
@@ -5627,6 +5649,7 @@ def api_xkeen_state():
 
 @app.route("/api/xkeen/add", methods=["POST"])
 @requires_auth
+@_apply_locked_route
 def api_xkeen_add():
     """Добавить outbound. Тело: form-data {payload, tag, overwrite, sub_url, note}.
     sub_url + note — meta-поля для UI, пишутся в outbound_meta.json (xray их не читает)."""
@@ -5635,20 +5658,23 @@ def api_xkeen_add():
     overwrite = request.form.get("overwrite") == "1"
     sub_url  = request.form.get("sub_url", "").strip()
     note     = request.form.get("note", "").strip()
+    if (sub_url or note) and keenetic_read_meta() is None:
+        return jsonify({"ok": False, "stderr": "Не удалось прочитать сведения об узлах. Добавление отменено."})
     result = keenetic_add_outbound(payload, tag_override=tag, overwrite=overwrite)
-    if result.get("ok") and (sub_url or note):
-        effective_tag = tag or result.get("tag")
-        if effective_tag:
-            keenetic_set_meta(effective_tag, sub_url=sub_url, note=note)
     if result.get("ok") and not result.get("applied_once"):
         sync = _auto_sync_template_ips_silent()
         if sync.get("changed"):
             result["auto_sync"] = f"🔁 Template auto-sync: +{len(sync.get('added', []))} / −{len(sync.get('removed', []))} IP (watchdog подхватит ≤1 мин)"
+    if result.get("ok") and (sub_url or note):
+        effective_tag = tag or result.get("tag")
+        if not effective_tag or not keenetic_set_meta(effective_tag, sub_url=sub_url, note=note):
+            result.update(ok=False, applied=True, stderr="Подключение применено, но сохранить сведения об узле не удалось.")
     return jsonify(result)
 
 
 @app.route("/api/xkeen/remove", methods=["POST"])
 @requires_auth
+@_apply_locked_route
 def api_xkeen_remove():
     """Удалить outbound по tag."""
     tag = request.form.get("tag", "").strip()
@@ -5656,7 +5682,8 @@ def api_xkeen_remove():
         return jsonify({"ok": False, "stderr": "tag не передан"})
     result = keenetic_remove_outbound(tag)
     if result.get("ok"):
-        keenetic_remove_meta_entry(tag)
+        if not keenetic_remove_meta_entry(tag):
+            result.update(ok=False, applied=True, stderr="Подключение удалено, но очистить сведения об узле не удалось.")
         # Чистим кэш probe-статуса чтобы не утекала память за месяцы работы
         _OUTBOUND_STATUS_CACHE.pop(tag, None)
         sync = {} if result.get("applied_once") else _auto_sync_template_ips_silent()
@@ -5667,6 +5694,7 @@ def api_xkeen_remove():
 
 @app.route("/api/xkeen/remove-bulk", methods=["POST"])
 @requires_auth
+@_apply_locked_route
 def api_xkeen_remove_bulk():
     """Удалить несколько outbound'ов одной транзакцией.
     Body: tags = newline или comma-separated список тегов."""
@@ -5676,7 +5704,8 @@ def api_xkeen_remove_bulk():
         return jsonify({"ok": False, "stderr": "tags не переданы"})
     result = keenetic_remove_outbounds_bulk(tags)
     for t in result.get("removed", []) or []:
-        keenetic_remove_meta_entry(t)
+        if not keenetic_remove_meta_entry(t):
+            result.update(ok=False, applied=True, stderr="Подключения удалены, но очистить все записи об узлах не удалось.")
         _OUTBOUND_STATUS_CACHE.pop(t, None)
     if result.get("removed") and not result.get("applied_once"):
         sync = _auto_sync_template_ips_silent()
@@ -5698,6 +5727,7 @@ def api_xkeen_probe_status():
 
 @app.route("/api/xkeen/meta", methods=["POST"])
 @requires_auth
+@_apply_locked_route
 def api_xkeen_meta():
     """Сохранить дружелюбные имена для outbound.
     Body: tag, provider, sub_name, sub_url (любые из последних трёх — опционально).
@@ -5712,11 +5742,12 @@ def api_xkeen_meta():
     if not fields:
         return jsonify({"ok": False, "stderr": "нет полей для сохранения"})
     ok = keenetic_set_meta(tag, **fields)
-    return jsonify({"ok": ok, "stdout": "Сохранено" if ok else "", "stderr": "" if ok else "write failed"})
+    return jsonify({"ok": ok, "stdout": "Сохранено" if ok else "", "stderr": "" if ok else "Не удалось прочитать или сохранить сведения об узле."})
 
 
 @app.route("/api/xkeen/sub-meta", methods=["POST"])
 @requires_auth
+@_apply_locked_route
 def api_xkeen_sub_meta():
     """Сохранить метаданные подписки (на уровне группы). Ключ = pbk.
     Body: pbk, note, expires_at (любые опциональные)."""
@@ -5739,7 +5770,7 @@ def api_xkeen_sub_meta():
     return jsonify({
         "ok": ok,
         "stdout": msg,
-        "stderr": "" if ok else "write failed",
+        "stderr": "" if ok else result.get("error", "Не удалось сохранить сведения о подписке."),
         "synced_pbks_count": len(synced),
     })
 
@@ -5773,6 +5804,7 @@ def api_xkeen_orphan_sub_meta():
 
 @app.route("/api/xkeen/remove-orphan-sub-meta", methods=["POST"])
 @requires_auth
+@_apply_locked_route
 def api_xkeen_remove_orphan_sub_meta():
     """Подчистить ВСЕ осиротевшие записи subscription_meta одной перезаписью."""
     return jsonify(keenetic_purge_orphan_sub_meta())
@@ -6435,6 +6467,16 @@ def _fp_change_info(parsed, old_fp):
     }
 
 
+def _subscription_tag_conflicts(tags, outbounds, metadata, sub_url):
+    occupied = {ob.get("tag") for ob in outbounds if ob.get("protocol") != "vless"} | {"direct", "block"}
+    for ob in outbounds:
+        tag = ob.get("tag")
+        owner = metadata.get(tag, {}).get("sub_url")
+        if owner and owner != sub_url:
+            occupied.add(tag)
+    return tags & occupied
+
+
 @app.route("/api/xkeen/subscription-preview", methods=["POST"])
 @requires_auth
 def api_xkeen_subscription_preview():
@@ -6459,12 +6501,18 @@ def api_xkeen_subscription_preview():
 
     # Текущие outbound'ы на роутере (strip //-комментариев — XKeen в свежем файле их кладёт)
     raw = keenetic_read_file(f"{cfg.KEENETIC_XRAY_CONFIGS}/04_outbounds.json")
-    cur_outbounds = []
-    if raw:
-        try:
-            cur_outbounds = json.loads(_strip_json_comments(raw)).get("outbounds", [])
-        except Exception:
-            pass
+    try:
+        cur_outbounds = json.loads(_strip_json_comments(raw) or "null")["outbounds"]
+        if not isinstance(cur_outbounds, list):
+            raise ValueError()
+    except (ValueError, KeyError, TypeError):
+        return jsonify({"ok": False, "stderr": "Не удалось прочитать список подключений роутера."})
+    metadata = keenetic_read_meta()
+    if metadata is None:
+        return jsonify({"ok": False, "stderr": "Не удалось проверить принадлежность узлов подпискам."})
+    found = len(parsed)
+    conflicts = _subscription_tag_conflicts({p["tag"] for p in parsed}, cur_outbounds, metadata, sub_url)
+    parsed = [p for p in parsed if p["tag"] not in conflicts]
     local_tags = {o.get("tag") for o in cur_outbounds if o.get("protocol") == "vless"}
     def _extract_full(o):
         v = ((o.get("settings") or {}).get("vnext") or [{}])[0] or {}
@@ -6608,8 +6656,7 @@ def api_xkeen_subscription_preview():
     # считаем orphan'ами — безопаснее не трогать.
     # _targets_preview / _failover_pos / _critical_roles уже определены выше
     # (общий источник истины для бейджей matches + orphans_local).
-    _meta = keenetic_read_meta()
-    this_sub_local_tags = {t for t in local_tags if (_meta.get(t, {}).get("sub_url") or "") == sub_url}
+    this_sub_local_tags = {t for t in local_tags if metadata.get(t, {}).get("sub_url") == sub_url}
     orphans_local = []
     for t in (this_sub_local_tags - sub_tags):
         critical_role = _critical_roles.get(t)  # None если t не в уникальной dropdown-роли
@@ -6631,10 +6678,9 @@ def api_xkeen_subscription_preview():
     new_expire = sub_info.get("expire_at", "")
     # Читаем sub_meta ОДИН раз на запрос (ниже используется ещё для existing_name) —
     # раньше было два отдельных SSH-чтения одного файла в одном preview.
-    try:
-        existing_sub_meta = keenetic_read_sub_meta()
-    except Exception:
-        existing_sub_meta = {}
+    existing_sub_meta = keenetic_read_sub_meta()
+    if existing_sub_meta is None:
+        return jsonify({"ok": False, "stderr": "Не удалось прочитать сведения о подписках."})
     if new_expire:
         # Этот sync будет писать в sub_meta по ключу sub_url, поэтому проверяем
         # сначала его, а потом fallback по pbk (если у старых записей он ключ).
@@ -6670,7 +6716,8 @@ def api_xkeen_subscription_preview():
 
     return jsonify({
         "ok": True,
-        "found_in_sub": len(parsed),
+        "found_in_sub": found,
+        "conflicting_tags": sorted(conflicts),
         "matches": matches,
         "orphans_in_sub": orphans_in_sub,
         "orphans_local": orphans_local,
@@ -6810,8 +6857,17 @@ def api_xkeen_subscription_sync():
     # ниже ловил только те, что были в активных ролях watchdog; outbound'ы из других подписок
     # «вне ролей» молча удалялись бы. Outbound'ы без meta.sub_url (legacy/ручной импорт)
     # тоже НЕ считаем orphan'ами — безопаснее не трогать.
-    _meta_for_orphans = keenetic_read_meta() if remove_orphans else {}
-    this_sub_local_tags = {t for t in local_tags if (_meta_for_orphans.get(t, {}).get("sub_url") or "") == sub_url}
+    metadata = keenetic_read_meta()
+    sub_meta = keenetic_read_sub_meta()
+    if metadata is None or sub_meta is None:
+        return jsonify({"ok": False, "stderr": "Не удалось прочитать сведения об узлах или подписках. Синхронизация отменена."})
+    conflicts = _subscription_tag_conflicts(sub_tags, outbounds, metadata, sub_url)
+    conflict_note = "Имена уже заняты другой подпиской или служебным выходом: " + ", ".join(sorted(conflicts))
+    parsed_by_tag = {tag: parsed for tag, parsed in parsed_by_tag.items() if tag not in conflicts}
+    if not parsed_by_tag:
+        return jsonify({"ok": False, "stderr": conflict_note})
+    sub_tags = set(parsed_by_tag)
+    this_sub_local_tags = {t for t in local_tags if metadata.get(t, {}).get("sub_url") == sub_url}
 
     # 0. PRE-CHECK: разделяем активные роли watchdog на ДВА класса по UX-важности:
     #   critical = 6 уникальных ролей-dropdown'ов из секции «🎯 Основное и резервное
@@ -6910,7 +6966,7 @@ def api_xkeen_subscription_sync():
         cfg_json["outbounds"] = keep
 
     if not (updated_tags or added_tags or removed_tags):
-        return jsonify({"ok": False, "stderr": "Изменений нет."})
+        return jsonify({"ok": False, "stderr": conflict_note if conflicts else "Изменений нет."})
 
     incompatible = {o["tag"] for o in outbounds if o.get("tag") in previous_ai_exits and o.get("tag") in updated_tags
                     and not _is_antigravity_exit(o)}
@@ -7005,29 +7061,21 @@ def api_xkeen_subscription_sync():
 
     # Записываем sub_url в meta для всех обновлённых/добавленных
     affected = list(updated_tags) + list(added_tags)
-    if affected:
-        meta = keenetic_read_meta()
-        for t in affected:
-            entry = dict(meta.get(t, {}))
-            if sub_url:
-                entry["sub_url"] = sub_url
-            entry["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            meta[t] = entry
-        for t in removed_tags:
-            meta.pop(t, None)
-        keenetic_write_meta(meta)
-    elif removed_tags:
-        meta = keenetic_read_meta()
-        for t in removed_tags:
-            meta.pop(t, None)
-        keenetic_write_meta(meta)
+    for tag in affected:
+        entry = metadata.setdefault(tag, {})
+        entry["sub_url"] = sub_url
+        entry["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    for tag in removed_tags:
+        metadata.pop(tag, None)
+    if not keenetic_write_meta(metadata):
+        return jsonify({"ok": False, "stderr": "Подключения применены, но сохранить их принадлежность подписке не удалось."})
 
     # Автоматическое обновление expires_at / sub_url в subscription_meta.json (group-level)
     # Ключ группы — sub_url если есть (объединяет провайдеров типа Provider B с разными pbk),
     # иначе pbk (для Provider A-подобных где pbk общий).
     sub_meta_updates = []  # для возврата клиенту: список (pbk_short, old, new, action)
     if new_expire_at or sub_url or profile_title:
-        sub_meta = keenetic_read_sub_meta()
+        sub_meta_changed = False
         affected_keys = set()
         # При sync через подписку — canonical key = sub_url (один на все обновлённые)
         if sub_url:
@@ -7071,6 +7119,7 @@ def api_xkeen_subscription_sync():
                         # Конфликт без явного разрешения — оставляем старое, фиксируем skip
                         sub_meta_updates.append({"pbk_short": pbk[:10] + "…", "action": "skip", "old": old_expire, "new": new_expire_at})
             if changed:
+                sub_meta_changed = True
                 entry["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
                 sub_meta[pbk] = entry
 
@@ -7097,6 +7146,7 @@ def api_xkeen_subscription_sync():
                         pbk_entry["updated_at"] = _now_str
                         synced_pbk_count += 1
                 if synced_pbk_count:
+                    sub_meta_changed = True
                     sub_meta_updates.append({
                         "pbk_short": "",
                         "action": "synced_to_pbks",
@@ -7104,10 +7154,10 @@ def api_xkeen_subscription_sync():
                         "new": str(synced_pbk_count),
                     })
 
-        if sub_meta_updates:
-            keenetic_write_sub_meta(sub_meta)
+        if sub_meta_changed and not keenetic_write_sub_meta(sub_meta):
+            return jsonify({"ok": False, "stderr": "Подключения применены, но сведения о подписке сохранить не удалось."})
 
-    parts = []
+    parts = [conflict_note] if conflicts else []
     if updated_tags: parts.append(f"🔄 Обновлено {len(updated_tags)}: {', '.join(updated_tags)}")
     if added_tags:   parts.append(f"➕ Добавлено {len(added_tags)}: {', '.join(added_tags)}")
     if removed_tags: parts.append(f"🗑 Удалено {len(removed_tags)}: {', '.join(removed_tags)}")
@@ -13433,7 +13483,7 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     <a href="javascript:restartDashboard()" class="tb-link" title="Перезапустить панель прямо отсюда — запрос на /api/xkeen/restart-dashboard, ~8 сек и обновление страницы. Если не сработает — откроется help с альтернативами.">🔄 рестарт</a>
     <span id="xray-status-badge" class="health-badge xs-pending" title="Состояние xray на роутере — обновляется каждые 60 сек. Клик → секция 📊 Статус XKeen.">⏳ xray ...</span>
     <span id="dashboard-health-badge" class="health-badge health-pending" title="Проверка процесса панели — каждые 15 сек">⏳ проверка...</span>
-    {% if is_first_run %}<a href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;" class="health-badge" style="background:#fde8c8; color:#7a5500; border:1px solid #e0c878; text-decoration:none; cursor:pointer; animation: blink 1.8s infinite;" title="Открыть настройки подключения к роутеру">{% if geoip_router_reachable %}Нет выходов{% else %}Проверить подключение{% endif %}</a>{% endif %}
+    {% if is_first_run %}<a href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;" class="health-badge" style="background:#fde8c8; color:#7a5500; border:1px solid #e0c878; text-decoration:none; cursor:pointer; animation: blink 1.8s infinite;" title="Открыть настройки подключения к роутеру">{% if outbounds_read_ok %}Нет выходов{% else %}Проверить подключение{% endif %}</a>{% endif %}
     <span id="panel-installed-version" class="health-badge" style="background:#f0e6ff; color:#5a3a99; border:1px solid #c9b3e0;" title="Установленная версия панели">v{{ dashboard_version }}</span>
     <a href="/logout" class="tb-link" title="Выход из аккаунта {{ username }}">⎋ выход</a>
   </span>
@@ -13479,6 +13529,9 @@ XKEEN_TEMPLATE = r"""<!doctype html>
     {% if not geoip_router_reachable %}
     <strong>Связь с роутером пока не подтверждена.</strong>
     <a class="xk-next-step" href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;">Подключить роутер</a>
+    {% elif not outbounds_read_ok %}
+    <strong>Порт роутера доступен, но прочитать список подключений не удалось.</strong>
+    <a class="xk-next-step" href="#section-router-config" onclick="openHelpAnchor('section-router-config'); return false;">Проверить настройки SSH</a>
     {% elif not vless_tags %}
     <strong>Роутер отвечает. Список подключений VLESS пока пуст.</strong>
     <a class="xk-next-step" href="#sub-url" onclick="openHelpAnchor('sub-url'); return false;">Добавить свою подписку</a>
@@ -18948,6 +19001,9 @@ async function previewSubscription() {
   html += `<br><br>`;
 
   // Конфликты по expires_at — другая дата у уже существующей группы
+  if (res.conflicting_tags && res.conflicting_tags.length) {
+    html += '<p>Пропущены занятые имена узлов: ' + res.conflicting_tags.map(t => escapeHtml(t)).join(', ') + '.</p>';
+  }
   if (res.expire_conflicts && res.expire_conflicts.length > 0) {
     html += `<div style="background:#fff4d6; border:2px solid #996600; border-radius:6px; padding:10px; margin-bottom:12px;">
       <strong style="color:#996600;">⚠️ У ${res.expire_conflicts.length} ${res.expire_conflicts.length === 1 ? 'группы' : 'групп'} уже задана дата истечения, и она ОТЛИЧАЕТСЯ от той что в подписке</strong>
@@ -19256,6 +19312,7 @@ async function syncSubscription() {
   }
 
   const actions = ['🔄 Обновить совпадающие'];
+  if (preview.conflicting_tags?.length) actions.push('Пропустить занятые имена: ' + preview.conflicting_tags.join(', '));
   if (addNew) actions.push('➕ Добавить новые');
   // Template literal (backtick) — нужно потому что Python хранит этот JS в raw-строке
   // (r-prefix), где `\\` НЕ интерпретируется. Single-quoted JS с апострофом в `dropdown'е`
@@ -19276,7 +19333,7 @@ async function syncSubscription() {
   const res = await apiCall('/api/xkeen/subscription-sync', fd);
   if (res.ok) {
     if ((res.added_tags||[]).length) _xkRemindAssignRole((res.added_tags||[]).join(', '));
-    flash(true, res.stdout || 'Обновлено');
+    flash(true, 'Обновлено', res.stdout);
     setTimeout(() => location.reload(), 3000);
   } else {
     flash(false, 'Ошибка', res.stderr);

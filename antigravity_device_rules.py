@@ -37,18 +37,56 @@ def device_rules(rules, domains):
             if isinstance(rule, dict) and (address := _address(rule, domains))]
 
 
+def _includes_port_443(ports):
+    for item in str(ports).split(","):
+        bounds = item.strip().split("-", 1)
+        try:
+            if int(bounds[0]) <= 443 <= int(bounds[-1]):
+                return True
+        except ValueError:
+            return True  # Не доказано, что ограничение исключает порт 443.
+    return False
+
+
+def _domain_matches(pattern, hosts):
+    kind, sep, value = pattern.partition(":")
+    if not sep:
+        return any(pattern.lower() in host for host in hosts)
+    value = value.lower() if kind != "regexp" else value
+    if kind == "full":
+        return value in hosts
+    if kind == "domain":
+        return any(host == value or host.endswith("." + value) for host in hosts)
+    if kind == "keyword":
+        return any(value in host for host in hosts)
+    if kind == "regexp":
+        try:
+            return any(re.search(value, host) for host in hosts)
+        except re.error:
+            raise ValueError("Шаблон содержит неверное регулярное выражение домена.") from None
+    return False
+
+
 def _overlaps(rule, address, domains):
-    hosts = [host.removeprefix("full:") for host in domains]
-    relevant = False
-    for pattern in rule.get("domain", []):
-        if pattern in domains or pattern in hosts:
-            relevant = True
-        if isinstance(pattern, str) and pattern.startswith("domain:"):
-            suffix = pattern[7:]
-            relevant |= any(host == suffix or host.endswith("." + suffix) for host in hosts)
-    if not relevant:
+    inbounds = rule.get("inboundTag")
+    if inbounds and not {"redirect", "tproxy"}.intersection(inbounds):
         return False
-    for source in rule.get("source", rule.get("sourceIP", [])):
+    if rule.get("network") and "tcp" not in str(rule["network"]).replace(" ", "").split(","):
+        return False
+    if "port" in rule and not _includes_port_443(rule["port"]):
+        return False
+    hosts = [host.removeprefix("full:").lower() for host in domains]
+    patterns = rule.get("domain", [])
+    if patterns and not any(_domain_matches(pattern, hosts) for pattern in patterns):
+        return False
+    # Правила IP-адресов назначения и других прикладных протоколов решаются
+    # по данным самого соединения. Здесь проверяются явные домены и правила устройств.
+    if not patterns and ("ip" in rule or "protocol" in rule):
+        return False
+    sources = rule.get("source", rule.get("sourceIP", []))
+    if not sources:
+        return True
+    for source in sources:
         try:
             if ipaddress.IPv4Address(address) in ipaddress.ip_network(source, strict=False):
                 return True
@@ -80,20 +118,29 @@ def edit_rule(template, address, tag, hosts, slots, expected=UNSPECIFIED):
     start, end = arrays[0]
     cursor = start + 1
     target = None
+    general_rules = []
     for index, rule in enumerate(rules):
         while masked[cursor].isspace() or masked[cursor] == ",":
             cursor += 1
         _, stop = decoder.raw_decode(masked, cursor)
         if _overlaps(rule, address, domains):
-            if _address(rule, domains) != address or target is not None:
+            if _address(rule, domains) == address:
+                if target is not None:
+                    raise ValueError("Для этого IPv4 найдено несколько одинаковых правил.")
+                target = (index, cursor, stop)
+            elif rule.get("source") or rule.get("sourceIP"):
                 raise ValueError("Для этого IPv4 есть пересекающиеся правила. Изменения не применены.")
-            target = (index, cursor, stop)
+            else:
+                general_rules.append(cursor)
         cursor = stop
     current = rules[target[0]]["outboundTag"] if target else ""
     if expected is not UNSPECIFIED and current != expected:
         raise ValueError("Правило изменилось. Требуется повторная проверка и выбор выхода.")
     anchors = list(re.finditer(r"(?m)^[ \t]*__AI_RULE_BLOCK__[ \t]*(?=\r?$)", template))
     anchor = anchors[0].start() if len(anchors) == 1 and start < anchors[0].start() < end else None
+    position = min([pos for pos in (anchor, target[1] if target else None) if pos is not None], default=end)
+    if tag and any(pos < position for pos in general_rules):
+        raise ValueError("Перед назначением уже действует общее правило этих подключений. Проверьте порядок маршрутов.")
     move_before_ai = tag and target and anchor is not None and target[1] > anchor
     if (not tag and not target) or (tag == current and not move_before_ai):
         return template

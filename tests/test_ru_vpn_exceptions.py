@@ -1,5 +1,6 @@
 """Проверка настройки исключений .ru без роутера."""
 
+from html.parser import HTMLParser
 from pathlib import Path
 import sys
 from unittest.mock import patch
@@ -8,6 +9,17 @@ from werkzeug.datastructures import MultiDict
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import dashboard as D
+
+
+class SectionFinder(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.matches = 0
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if values.get("data-xk-sub") == "🔀 Домены .ru через VPN" and values.get("data-xk-page-id") == "ru-vpn":
+            self.matches += 1
 
 
 def main():
@@ -141,7 +153,9 @@ def main():
         page = client.get("/xkeen")
         assert page.status_code == 200
         html = page.get_data(as_text=True)
-        assert 'data-xk-sub="🔀 Домены .ru через VPN" data-xk-page-id="ru-vpn"' in html
+        finder = SectionFinder()
+        finder.feed(html)
+        assert finder.matches == 1
         assert html.count('id="ru-vpn-exceptions"') == 1
         assert "addRuVpnPreset('pikabu')" in html
         assert 'id="ru-vpn-save-status" class="subtitle" role="status"' in html

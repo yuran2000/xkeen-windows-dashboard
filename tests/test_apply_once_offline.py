@@ -524,7 +524,7 @@ REAL_BULK = D.keenetic_remove_outbounds_bulk
 def setup(apply_status="OK", wd_ver=36, fresh_subs=None):
     calls.clear()
     order.clear()
-    D.keenetic_get_outbounds = lambda: list(OBS)
+    D.keenetic_get_outbounds = lambda **kw: list(OBS)
     D.keenetic_get_watchdog_targets = lambda strict=False: dict(TARGETS)
     _reads = [dict(SUBS), dict(fresh_subs if fresh_subs is not None else SUBS)]
     D.keenetic_read_sub_meta = lambda: _reads.pop(0) if len(_reads) > 1 else _reads[0]
