@@ -4,10 +4,7 @@
 
 **НЕ открывай публичный Issue** для security-issues — это раскроет проблему всем до того как будет фикс.
 
-Вместо этого:
-
-1. **GitHub Security Advisories** (preferred): репо → вкладка **Security** → **Report a vulnerability** → откроется private-форма. Только владелец репо увидит.
-2. Или **email** на адрес из коммитов: посмотри в `git log --format="%ae" | head -1` (без `mailto:` URL — анти-спам).
+Для закрытого сообщения открыть вкладку **Security** репозитория и выбрать **Report a vulnerability**.
 
 **Ожидаемое время ответа**: 1-7 дней.
 

@@ -137,3 +137,7 @@ PROFILES = [
 # %LOCALAPPDATA%/AIAccessWatch пользователя панели. Для задачи панели под SYSTEM
 # указать папку пользователя, запустившего монитор. Из нее читается только last-run.json.
 AI_ACCESS_WATCH_STATE_DIR = ""
+
+# Папка с last-run.json для нестандартной задачи монитора Antigravity.
+# Штатное задание XKeenAntigravityWatch сообщает свой путь панели автоматически.
+ANTIGRAVITY_WATCH_STATE_DIR = ""

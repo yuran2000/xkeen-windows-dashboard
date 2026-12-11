@@ -17,6 +17,9 @@ import re
 import io
 import base64
 import os
+import ntpath
+import shlex
+import xml.etree.ElementTree as ET
 import subprocess
 import tempfile
 
@@ -192,6 +195,9 @@ if _ext_ini and os.path.isfile(_ext_ini):
     import configparser as _cp_mod
     _cp = _cp_mod.ConfigParser()
     _cp.read(_ext_ini, encoding="utf-8-sig")  # utf-8-sig игнорит BOM от PowerShell Set-Content
+    _monitor_dir = _cp.get("monitor", "antigravity_state_dir", raw=True, fallback="").strip()
+    if _monitor_dir:
+        cfg.ANTIGRAVITY_WATCH_STATE_DIR = _monitor_dir
     if _cp.has_section("server"):
         if _cp.has_option("server", "port"):
             cfg.DASHBOARD_PORT = _cp.getint("server", "port")
@@ -5351,14 +5357,36 @@ def _read_antigravity_state(path):
     return {}
 
 
+def _antigravity_state_dir():
+    configured = getattr(cfg, "ANTIGRAVITY_WATCH_STATE_DIR", "")
+    if configured:
+        return configured
+    # The installer records its state directory in a fixed Task Scheduler action.
+    # Read that registration as data. Never run the action or search other profiles.
+    windows = os.environ.get("SystemRoot")
+    if os.name == "nt" and windows:
+        task = os.path.join(windows, "System32", "Tasks", "XKeenAntigravityWatch")
+        try:
+            action = ET.parse(task).findtext("./{*}Actions/{*}Exec/{*}Arguments", default="")
+            args = [arg.strip('"') for arg in shlex.split(action, posix=False)]
+            if (len(args) == 8 and ntpath.basename(args[3]).lower() == "antigravity_watch.py"
+                    and args[4] == "--log" and args[6] == "--state-dir"
+                    and re.fullmatch(r"[A-Za-z]:", ntpath.splitdrive(args[7])[0])
+                    and ntpath.isabs(args[7])):
+                return args[7]
+        except (OSError, ET.ParseError, ValueError):
+            pass
+    local = os.environ.get("LOCALAPPDATA")
+    return os.path.join(local, "AntigravityWatch") if local else None
+
+
 @app.route("/api/xkeen/antigravity-monitor")
 @requires_auth
 def api_xkeen_antigravity_monitor():
     """Read the local monitor's status without exposing its log or Telegram settings."""
-    local = os.environ.get("LOCALAPPDATA")
-    if not local:
+    root = _antigravity_state_dir()
+    if not root:
         return jsonify({"available": False})
-    root = os.path.join(local, "AntigravityWatch")
     run = _read_antigravity_state(os.path.join(root, "last-run.json"))
     checked_at = run.get("checked_at")
     if type(checked_at) not in (int, float) or not 0 < checked_at < 5_000_000_000:
@@ -13783,27 +13811,28 @@ XKEEN_TEMPLATE = r"""<!doctype html>
             <small>Проверка правил читает конфигурацию XKeen. Фактический маршрут подтверждается отдельным замером с устройства.</small>
           </details>
           <details id="antigravity-monitor" style="margin: 8px 0;" ontoggle="if (this.open && !antigravityDevices) checkAntigravityRoutes()">
-            <summary><strong>Google Antigravity и Gemini — ошибки RU / HTTP 403</strong></summary>
-<div class="xk-context-help"><a class="btn btn-sm btn-secondary" href="#help-ai-assign" onclick="openHelpAnchor('help-ai-assign'); return false;">Помощь</a><span>Настройка, проверка и снятие правила Antigravity</span></div>
-            <p class="text-muted">Локальный монитор читает журнал на компьютере с Antigravity. При свежей ошибке панель проверяет правила маршрутизации.</p>
-            <p id="antigravity-monitor-status" aria-live="polite">Проверяю наличие локального монитора…</p>
-            <button type="button" class="btn btn-sm" data-search-keywords="Antigravity диагностика RU 403 AICode проверить маршрут" onclick="checkAntigravityRoutes()">Проверить правила Antigravity</button>
-            <div id="antigravity-route-status" aria-live="polite" style="margin-top: 6px;"></div>
-            <h4>Выделенный IPv6-выход Antigravity</h4>
-            <p>В списке показаны компьютеры с отдельным правилом. Для нового устройства требуется его локальный IPv4.</p>
-            <p><a href="#help-ai-device" onclick="openHelpAnchor('help-ai-device'); return false;">Как выбрать подключение для AI и проверить его</a> · <a href="#help-ai-remove" onclick="openHelpAnchor('help-ai-remove'); return false;">Как снять отдельное правило</a></p>
+            <summary><strong>Antigravity и Gemini на одном компьютере</strong></summary>
+            <p>Выбрать компьютер, на котором установлен Antigravity. Его запросы к API Google можно направить через отдельное подключение.</p>
             <label for="antigravity-device">Компьютер</label>
-            <select id="antigravity-device" onchange="pickAntigravityDevice(this.value)"><option value="">Новый компьютер</option></select>
-            <label for="antigravity-client-address">IPv4 компьютера</label>
-            <input id="antigravity-client-address" type="text" inputmode="decimal" placeholder="Например, 192.168.1.20" oninput="showAntigravityDevice(true)">
+            <select id="antigravity-device" onchange="pickAntigravityDevice(this.value)"><option value="">Указать адрес вручную</option></select>
+            <label for="antigravity-client-address">Локальный IPv4</label>
+            <input id="antigravity-client-address" type="text" inputmode="decimal" placeholder="Например, 192.168.1.20" aria-describedby="antigravity-address-hint" oninput="showAntigravityDevice(true)">
+            <p id="antigravity-address-hint" class="text-muted">Адрес есть в списке устройств Keenetic и в строке «IPv4-адрес» команды <code>ipconfig</code> на этом компьютере.</p>
             <p id="antigravity-current-exit" aria-live="polite"></p>
-            <label for="antigravity-exit">Выход gRPC с TLS</label>
-            <select id="antigravity-exit"><option value="">Сначала проверить правила</option></select>
+            <label for="antigravity-exit">Подключение для Antigravity</label>
+            <select id="antigravity-exit" onchange="showAntigravityDevice(false)"><option value="">Загрузка подключений…</option></select>
+            <p id="antigravity-exit-hint" aria-live="polite"></p>
             <p>
               <button id="antigravity-save" type="button" class="btn btn-sm" disabled onclick="saveAntigravityRule('save')">Применить для этого ПК</button>
               <button id="antigravity-remove" type="button" class="btn btn-sm btn-secondary" disabled onclick="saveAntigravityRule('remove')">Снять для этого ПК</button>
             </p>
             <p id="antigravity-apply-status" aria-live="polite"></p>
+            <button type="button" class="btn btn-sm btn-secondary" data-search-keywords="Antigravity диагностика RU 403 AICode проверить маршрут" onclick="checkAntigravityRoutes()">Проверить правила</button>
+            <a href="#help-ai-assign" onclick="openHelpAnchor('help-ai-assign'); return false;">Как настроить подключение</a>
+            <details data-xk-keep-inline><summary>Подробности правил по доменам</summary><div id="antigravity-route-status"></div></details>
+            <h4>Монитор журнала Antigravity</h4>
+            <p id="antigravity-monitor-status" aria-live="polite">Читаю время последней проверки…</p>
+            <a href="#help-antigravity-watch" onclick="openHelpAnchor('help-antigravity-watch'); return false;">Как подключить монитор</a>
             <h4>Отдельный аккаунт Google</h4>
             <p>Открыть регистрацию в отдельном профиле браузера. Данные и подтверждение вводятся на сайте Google. Проверить доступность можно в официальной справке Antigravity.</p>
             <p><a href="https://accounts.google.com/signup" target="_blank" rel="noopener noreferrer">Создать аккаунт Google</a>
@@ -16694,16 +16723,19 @@ Use this token to access the HTTP API:
         <li>Отметить нужный выход и нажать <strong>Добавить выбранные</strong>. Для импорта всех новых выходов достаточно включить <strong>Добавить новые</strong> и нажать <strong>Скачать и обновить</strong>.</li>
         <li>В списке выхода для Antigravity доступны профили <strong>VLESS с gRPC и TLS</strong>. IPv6 на стороне сервера подтверждается у провайдера или замером на своем сервере. Если подписка не открывается в панели либо не содержит нужного транспорта, можно запросить подходящую подписку или импортировать отдельную VLESS-ссылку через <a href="#payload" onclick="openHelpAnchor('payload'); return false;">Добавить новый outbound</a>.</li>
       </ol>
+      <h4 id="help-antigravity-watch">Как подключить монитор журнала</h4>
+      <p>На ПК с Antigravity установить монитор по инструкции в <code>docs/ANTIGRAVITY.md</code>. Если панель работает на этом же ПК, она читает папку отчета штатной задачи Windows <code>XKeenAntigravityWatch</code>.</p>
+      <p>Для задачи с другим именем указать полный путь к папке с <code>last-run.json</code> в настройке панели <code>ANTIGRAVITY_WATCH_STATE_DIR</code> файла <code>config_local.py</code>. Для portable доступен параметр <code>antigravity_state_dir</code> раздела <code>[monitor]</code> в <code>config.ini</code>. После изменения настройки перезапустить только панель.</p>
       <h4 id="help-ai-assign" data-search-keywords="как настроить AI на одном ПК выбрать подключение для компьютера Antigravity Антигравити назначить выход закрепить IPv4">Назначение выхода одному ПК</h4>
       <p>Общий AI-выход обслуживает домены из списка AI. Отдельное правило Antigravity имеет приоритет для одного локального IPv4 и трех API на TCP/443. Остальной трафик устройства идет по общим правилам роутера.</p>
       <ol>
         <li>В списке устройств Keenetic закрепить за нужным компьютером его локальный IPv4 и включить компьютер в <a href="#help-policy-clients" onclick="openHelpAnchor('help-policy-clients'); return false;">политику XKeen</a>.</li>
-        <li>Открыть <a href="#antigravity-monitor" onclick="openHelpAnchor('antigravity-monitor'); return false;">Каналы → AI → Google Antigravity и Gemini</a> и нажать <strong>Проверить правила Antigravity</strong>. В списке «Компьютер» показаны адреса с отдельным назначением. Для нового устройства нужно ввести IPv4 вручную.</li>
+        <li>Открыть <a href="#antigravity-monitor" onclick="openHelpAnchor('antigravity-monitor'); return false;">Каналы → AI → Google Antigravity и Gemini</a> и нажать <strong>Проверить правила</strong>. В списке «Компьютер» показаны адреса с отдельным назначением. Для нового устройства нужно ввести IPv4 вручную.</li>
         <li>Сверить текущий выход, выбрать импортированный профиль и нажать <strong>Применить для этого ПК</strong>. Применение может ненадолго прервать связь через роутер.</li>
       </ol>
       <h4 id="help-ai-check" data-search-keywords="как проверить маршрут Antigravity Антигравити проверить работает Antigravity TLS замер фактический маршрут Google Gemini 403 недоступен регион">Проверка правила, соединения и ответа модели</h4>
       <ol>
-        <li><strong>Правило.</strong> Кнопка <strong>Проверить правила Antigravity</strong> показывает, какое подключение назначено каждому адресу в настройках роутера.</li>
+        <li><strong>Правило.</strong> Кнопка <strong>Проверить правила</strong> показывает, какое подключение назначено каждому адресу в настройках роутера.</li>
         <li><strong>Соединение.</strong> В <a href="#ai-access-diagnostics" onclick="openHelpAnchor('ai-access-diagnostics'); return false;">Доступ и маршруты AI</a> открыть <strong>TLS-замер с устройства</strong> и выполнить замер именно на выбранном ПК. Он проверяет соединение с API. Для подтверждения выходного адреса требуется наблюдение на самом сервере. Страница проверки IP в браузере может идти по другому правилу.</li>
         <li><strong>Аккаунт.</strong> Отправить короткий запрос в Antigravity на выбранном ПК. Ответ проверяет доступ модели для этого аккаунта. При HTTP 403 в диагностике выбрать сообщение, которое показало приложение, и сверить официальный список регионов и статус сервиса.</li>
       </ol>
@@ -20674,6 +20706,8 @@ function pickAntigravityDevice(address) {
 function showAntigravityDevice(selectExit) {
   const address = document.getElementById('antigravity-client-address').value.trim();
   const rows = (antigravityDevices || []).filter(row => row.address === address);
+  const octets = address.split('.');
+  const valid = octets.length === 4 && octets.every(n => /^(0|[1-9][0-9]{0,2})$/.test(n) && Number(n) <= 255);
   const existing = rows.length === 1 ? rows[0].exit : '';
   const picker = document.getElementById('antigravity-device');
   picker.value = rows.length ? address : '';
@@ -20681,10 +20715,11 @@ function showAntigravityDevice(selectExit) {
   if (selectExit) exits.value = Array.from(exits.options).some(o => o.value === existing) ? existing : '';
   const label = document.getElementById('antigravity-current-exit');
   label.textContent = !address ? '' : rows.length > 1 ? 'Для этого IPv4 найдено несколько правил.'
+    : !valid ? 'Нужен IPv4 из четырех чисел от 0 до 255.'
     : existing ? 'Текущий выход для ' + address + ' → ' + existing
     : antigravityDevices ? 'Отдельное правило для ' + address + ' еще не настроено.' : '';
-  const disabled = !antigravityDevices || antigravityBusy || rows.length > 1 || !address;
-  document.getElementById('antigravity-save').disabled = disabled || !exits.value;
+  const disabled = !antigravityDevices || antigravityBusy || rows.length > 1 || !valid;
+  document.getElementById('antigravity-save').disabled = disabled || !exits.value || exits.value === existing;
   document.getElementById('antigravity-remove').disabled = disabled || !existing;
 }
 
@@ -20710,16 +20745,22 @@ async function checkAntigravityRoutes() {
     }
 
     const exits = document.getElementById('antigravity-exit');
-    if (exits) {
-      exits.replaceChildren(new Option('Выбрать профиль', ''));
-      for (const tag of data.eligible_exits || []) exits.add(new Option(tag, tag));
-      exits.onchange = () => showAntigravityDevice(false);
-    }
+    const pendingExit = exits.value;
+    const address = document.getElementById('antigravity-client-address').value.trim();
+    const previous = (antigravityDevices || []).find(row => row.address === address);
+    exits.replaceChildren(new Option('Выбрать подключение', ''));
+    for (const tag of data.eligible_exits || []) exits.add(new Option(tag, tag));
+    document.getElementById('antigravity-exit-hint').textContent = exits.options.length > 1 ? ''
+      : 'Подходящих подключений пока нет. В разделе «Подключения» добавить профиль gRPC с TLS и снова проверить правила.';
     antigravityDevices = data.devices;
     const devices = document.getElementById('antigravity-device');
-    devices.replaceChildren(new Option('Новый компьютер', ''));
+    devices.replaceChildren(new Option('Указать адрес вручную', ''));
     for (const row of antigravityDevices) devices.add(new Option(row.address + ' → ' + row.exit, row.address));
     showAntigravityDevice(true);
+    if (!antigravityBusy && pendingExit && pendingExit !== previous?.exit && [...exits.options].some(o => o.value === pendingExit)) {
+      exits.value = pendingExit;
+      showAntigravityDevice(false);
+    }
     const note = document.createElement('p');
     note.textContent = 'Фактический IPv6-выход проверяется отдельным TLS-замером. Доступ определяет Google.';
     box.append(note);
@@ -20727,6 +20768,7 @@ async function checkAntigravityRoutes() {
     if (read !== antigravityRead) return;
     antigravityDevices = null;
     showAntigravityDevice(false);
+    document.getElementById('antigravity-exit-hint').textContent = 'Не удалось прочитать правила. Проверить подключение панели к Keenetic и повторить проверку.';
     box.textContent = 'Не удалось прочитать действующие правила XKeen.';
   }
 }
@@ -20785,19 +20827,20 @@ async function refreshAntigravityMonitor() {
     aiAntigravitySignal = !fresh ? '' : data.signals.includes('RU') ? 'region' : 'forbidden';
     renderAiAccessAdvice();
     if (!data.available) {
-      box.textContent = 'На компьютере этой панели не найден локальный монитор.';
+      box.textContent = 'Панель пока не получила отчет. Проверить задачу Windows и папку отчета по инструкции ниже.';
       return;
     }
+    const checked = new Date(data.checked_at * 1000).toLocaleString('ru-RU');
     if (Date.now() / 1000 - data.checked_at > 180) {
-      box.textContent = 'Последняя проверка журнала была более трех минут назад.';
+      box.textContent = 'Последний отчет получен ' + checked + '. Нового отчета больше трех минут.';
       return;
     }
     if (!data.latest) {
-      box.textContent = 'Журнал проверяется. Новых ошибок RU или HTTP 403 нет.';
+      box.textContent = 'Журнал проверен ' + checked + '. Ошибок RU или HTTP 403 в сводке нет.';
       return;
     }
     const when = new Date(data.latest * 1000).toLocaleString('ru-RU');
-    box.textContent = 'Последняя ошибка ' + data.signals.join(' / ') + ' · ' + when;
+    box.textContent = 'Журнал проверен ' + checked + '. Последняя ошибка ' + data.signals.join(' / ') + ' · ' + when;
     if (Date.now() / 1000 - data.latest < 180 && data.latest > lastAntigravityDiagnosticAt) {
       lastAntigravityDiagnosticAt = data.latest;
       checkAntigravityRoutes();
@@ -24725,44 +24768,7 @@ document.addEventListener('DOMContentLoaded', () => {
   <a href="https://github.com/yuran2000/xkeen-windows-dashboard" target="_blank" rel="noopener" style="color:#5a3a99;text-decoration:none;">проект на GitHub</a>
   &nbsp;·&nbsp;
   <a href="https://github.com/yuran2000/xkeen-windows-dashboard/issues" target="_blank" rel="noopener" style="color:#5a3a99;text-decoration:none;">задать вопрос / сообщить о баге (Issues)</a>
-  &nbsp;·&nbsp;
-  <a href="#" id="xk-contact-mail" rel="nofollow" style="color:#5a3a99;text-decoration:none;" title="Показать адрес и скопировать в буфер">✉ написать автору на почту</a>
-  <span id="xk-mail-reveal" style="display:none;"></span>
-  <div style="margin-top:7px;font-size:0.86em;color:#999;">Не разобрался или что-то не работает — написать, помогу.</div>
 </footer>
-<script>
-(function(){
-  // E-mail автора собирается из частей в момент клика — открытого адреса в HTML НЕТ (анти-спам:
-  // скрейперы ищут mailto:/шаблон x@y и не находят; адрес попадает в DOM только после клика человека).
-  var a = document.getElementById('xk-contact-mail');
-  var box = document.getElementById('xk-mail-reveal');
-  if (!a || !box) return;
-  var addr = ['yu','yuriy'].join('.') + String.fromCharCode(64) + ['gmail','com'].join('.');
-  var subj = encodeURIComponent('xray-dashboard — вопрос');
-  a.addEventListener('click', function(e){
-    e.preventDefault();
-    // Показываем адрес ТЕКСТОМ (работает даже без почтового клиента) + кладём в буфер обмена.
-    // Ссылка mailto рядом — для тех, у кого клиент настроен (нажимать необязательно).
-    a.style.display = 'none';
-    box.style.display = 'inline';
-    box.innerHTML = '✉ <a href="mailto:' + addr + '?subject=' + subj + '" style="color:#5a3a99;">' + addr + '</a> <span id="xk-mail-note" style="color:#2e7d32;font-size:0.85em;"></span>';
-    var note = document.getElementById('xk-mail-note');
-    var ok = function(){ if (note) note.textContent = ' — скопировано, можно вставить в письмо'; };
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(addr).then(ok, function(){});
-      } else {
-        // fallback для http-LAN (clipboard API доступен только в https/localhost)
-        var t = document.createElement('textarea');
-        t.value = addr; t.style.position = 'fixed'; t.style.opacity = '0';
-        document.body.appendChild(t); t.focus(); t.select();
-        try { document.execCommand('copy'); ok(); } catch (_e) {}
-        document.body.removeChild(t);
-      }
-    } catch (err) {}
-  });
-})();
-</script>
 
 </body>
 </html>"""

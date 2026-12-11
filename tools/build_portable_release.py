@@ -64,6 +64,8 @@ def build_portable(output, temporary, commit):
     ])
     app = dist / "xray-dashboard"
     shutil.copytree(ROOT / "docs", app / "docs")
+    for helper in ("antigravity_watch.py", "ai_error_codes.py"):
+        shutil.copy2(ROOT / helper, app / helper)
     shutil.copy2(ROOT / "README.md", app / "README.md")
     pyinstaller("dashboard-updater", "dashboard_update.py", "--onefile", app, [])
     release.portable_arch(app / "xray-dashboard.exe")
