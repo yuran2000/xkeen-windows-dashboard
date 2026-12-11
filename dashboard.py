@@ -233,7 +233,7 @@ import dashboard_update
 
 # ============== ВЕРСИЯ ПАНЕЛИ ==============
 # Version of the loaded source. The updater also uses it to validate the release tag.
-_VERSION_FALLBACK = "1.4.15"
+_VERSION_FALLBACK = "1.4.16"
 _DASHBOARD_SOURCE_SHA256 = ""
 _DASHBOARD_BUILD = ""
 if not getattr(sys, "frozen", False):
@@ -5357,24 +5357,56 @@ def _read_antigravity_state(path):
     return {}
 
 
+def _watch_profile_state(sid):
+    if not re.fullmatch(r"S-1-(?:\d+-)+\d+", sid):
+        return None
+    import winreg
+    key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" + "\\" + sid
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as profile:
+        path = os.path.expandvars(winreg.QueryValueEx(profile, "ProfileImagePath")[0])
+    if re.fullmatch(r"[A-Za-z]:", ntpath.splitdrive(path)[0]) and ntpath.isabs(path):
+        return os.path.join(path, "AppData", "Local", "AntigravityWatch")
+
+
+def _registered_watch_directory(task):
+    try:
+        xml = ET.parse(task)
+        action = xml.findtext("./{*}Actions/{*}Exec/{*}Arguments", default="")
+        args = [arg.strip('"') for arg in shlex.split(action, posix=False)]
+        if (len(args) not in (4, 8) or args[:3] != ["-B", "-X", "utf8"]
+                or ntpath.basename(args[3]).lower() != "antigravity_watch.py"):
+            return None
+        if len(args) == 4:
+            return _watch_profile_state(xml.findtext("./{*}Principals/{*}Principal/{*}UserId", ""))
+        if (args[4] == "--log" and args[6] == "--state-dir"
+                and re.fullmatch(r"[A-Za-z]:", ntpath.splitdrive(args[7])[0])
+                and ntpath.isabs(args[7])):
+            return args[7]
+    except (OSError, ET.ParseError, ValueError):
+        pass
+
+
 def _antigravity_state_dir():
     configured = getattr(cfg, "ANTIGRAVITY_WATCH_STATE_DIR", "")
     if configured:
         return configured
-    # The installer records its state directory in a fixed Task Scheduler action.
-    # Read that registration as data. Never run the action or search other profiles.
+    # Prefer the standard registration. Older monitor tasks use the owner's profile.
     windows = os.environ.get("SystemRoot")
     if os.name == "nt" and windows:
-        task = os.path.join(windows, "System32", "Tasks", "XKeenAntigravityWatch")
+        tasks = os.path.join(windows, "System32", "Tasks")
+        standard = "XKeenAntigravityWatch"
+        root = _registered_watch_directory(os.path.join(tasks, standard))
+        if root:
+            return root
         try:
-            action = ET.parse(task).findtext("./{*}Actions/{*}Exec/{*}Arguments", default="")
-            args = [arg.strip('"') for arg in shlex.split(action, posix=False)]
-            if (len(args) == 8 and ntpath.basename(args[3]).lower() == "antigravity_watch.py"
-                    and args[4] == "--log" and args[6] == "--state-dir"
-                    and re.fullmatch(r"[A-Za-z]:", ntpath.splitdrive(args[7])[0])
-                    and ntpath.isabs(args[7])):
-                return args[7]
-        except (OSError, ET.ParseError, ValueError):
+            with os.scandir(tasks) as entries:
+                roots = {ntpath.normcase(root) for entry in entries
+                         if entry.name.lower().endswith("antigravitywatch")
+                         and entry.name.lower() != standard.lower() and entry.is_file(follow_symlinks=False)
+                         and (root := _registered_watch_directory(entry.path))}
+            if roots:
+                return roots.pop() if len(roots) == 1 else None
+        except OSError:
             pass
     local = os.environ.get("LOCALAPPDATA")
     return os.path.join(local, "AntigravityWatch") if local else None
@@ -13827,8 +13859,10 @@ XKEEN_TEMPLATE = r"""<!doctype html>
               <button id="antigravity-remove" type="button" class="btn btn-sm btn-secondary" disabled onclick="saveAntigravityRule('remove')">Снять для этого ПК</button>
             </p>
             <p id="antigravity-apply-status" aria-live="polite"></p>
+            <p id="antigravity-next-step" aria-live="polite">Выбрать компьютер или указать его локальный IPv4.</p>
             <button type="button" class="btn btn-sm btn-secondary" data-search-keywords="Antigravity диагностика RU 403 AICode проверить маршрут" onclick="checkAntigravityRoutes()">Проверить правила</button>
             <a href="#help-ai-assign" onclick="openHelpAnchor('help-ai-assign'); return false;">Как настроить подключение</a>
+            <p>Проверка правил читает конфигурацию. TLS с выбранного ПК проверяет связь с API. Публичный IP выхода можно подтвердить по соединению на шлюзе. Ответ модели после входа подтверждает доступ аккаунта.</p>
             <details data-xk-keep-inline><summary>Подробности правил по доменам</summary><div id="antigravity-route-status"></div></details>
             <h4>Монитор журнала Antigravity</h4>
             <p id="antigravity-monitor-status" aria-live="polite">Читаю время последней проверки…</p>
@@ -16725,7 +16759,7 @@ Use this token to access the HTTP API:
       </ol>
       <h4 id="help-antigravity-watch">Как подключить монитор журнала</h4>
       <p>На ПК с Antigravity установить монитор по инструкции в <code>docs/ANTIGRAVITY.md</code>. Если панель работает на этом же ПК, она читает папку отчета штатной задачи Windows <code>XKeenAntigravityWatch</code>.</p>
-      <p>Для задачи с другим именем указать полный путь к папке с <code>last-run.json</code> в настройке панели <code>ANTIGRAVITY_WATCH_STATE_DIR</code> файла <code>config_local.py</code>. Для portable доступен параметр <code>antigravity_state_dir</code> раздела <code>[monitor]</code> в <code>config.ini</code>. После изменения настройки перезапустить только панель.</p>
+      <p>Для нестандартного каталога или нескольких пользовательских мониторов указать полный путь к папке с <code>last-run.json</code> в настройке панели <code>ANTIGRAVITY_WATCH_STATE_DIR</code> файла <code>config_local.py</code>. Для portable доступен параметр <code>antigravity_state_dir</code> раздела <code>[monitor]</code> в <code>config.ini</code>. После изменения настройки перезапустить только панель.</p>
       <h4 id="help-ai-assign" data-search-keywords="как настроить AI на одном ПК выбрать подключение для компьютера Antigravity Антигравити назначить выход закрепить IPv4">Назначение выхода одному ПК</h4>
       <p>Общий AI-выход обслуживает домены из списка AI. Отдельное правило Antigravity имеет приоритет для одного локального IPv4 и трех API на TCP/443. Остальной трафик устройства идет по общим правилам роутера.</p>
       <ol>
@@ -20716,11 +20750,18 @@ function showAntigravityDevice(selectExit) {
   const label = document.getElementById('antigravity-current-exit');
   label.textContent = !address ? '' : rows.length > 1 ? 'Для этого IPv4 найдено несколько правил.'
     : !valid ? 'Нужен IPv4 из четырех чисел от 0 до 255.'
-    : existing ? 'Текущий выход для ' + address + ' → ' + existing
+    : existing ? 'Правило для ' + address + ' → ' + existing
     : antigravityDevices ? 'Отдельное правило для ' + address + ' еще не настроено.' : '';
   const disabled = !antigravityDevices || antigravityBusy || rows.length > 1 || !valid;
   document.getElementById('antigravity-save').disabled = disabled || !exits.value || exits.value === existing;
   document.getElementById('antigravity-remove').disabled = disabled || !existing;
+  const next = document.getElementById('antigravity-next-step');
+  if (!antigravityDevices) next.textContent = 'Проверить правила и связь панели с Keenetic.';
+  else if (!valid) next.textContent = 'Выбрать компьютер или указать его локальный IPv4.';
+  else if (rows.length > 1) next.textContent = 'Открыть подробности и проверить повторяющиеся правила.';
+  else if (exits.value && exits.value !== existing) next.textContent = 'Применить выбранное подключение для этого ПК.';
+  else if (existing) next.textContent = 'Выполнить TLS-проверку на этом ПК, затем войти в Antigravity и запросить ответ модели.';
+  else next.textContent = exits.options.length > 1 ? 'Выбрать подключение для этого ПК.' : 'Добавить подключение из подписки и повторить проверку.';
 }
 
 async function checkAntigravityRoutes() {
@@ -20761,9 +20802,6 @@ async function checkAntigravityRoutes() {
       exits.value = pendingExit;
       showAntigravityDevice(false);
     }
-    const note = document.createElement('p');
-    note.textContent = 'Фактический IPv6-выход проверяется отдельным TLS-замером. Доступ определяет Google.';
-    box.append(note);
   } catch {
     if (read !== antigravityRead) return;
     antigravityDevices = null;

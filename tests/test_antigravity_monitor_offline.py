@@ -35,6 +35,20 @@ with tempfile.TemporaryDirectory() as tmp:
             payload = client.get(endpoint).get_json()
             assert payload["checked_at"] == 200 and payload["signals"] == ["RU"]
             assert "TEST_DO_NOT_COPY" not in str(payload)
+            legacy = task.with_name("ExampleAntigravityWatch")
+            legacy.write_text(watch.task_xml("S-1-5-21-1", base / "pythonw.exe", watcher, args[:4]), encoding="utf-16")
+            with patch.object(panel, "_watch_profile_state", return_value=str(owner)) as profile:
+                assert client.get(endpoint).get_json()["available"]
+                profile.assert_not_called()
+                task.unlink()
+                assert client.get(endpoint).get_json()["checked_at"] == 200
+                profile.assert_called_once_with("S-1-5-21-1")
+                duplicate = task.with_name("SecondAntigravityWatch")
+                duplicate.write_text(watch.task_xml("S-1-5-21-2", base / "pythonw.exe", watcher,
+                                                     args[:-1] + [str(local)]), encoding="utf-16")
+                assert client.get(endpoint).get_json() == {"available": False}
+                duplicate.unlink()
+            legacy.unlink()
         with patch.object(panel.cfg, "ANTIGRAVITY_WATCH_STATE_DIR", str(base / "missing")):
             assert client.get(endpoint).get_json() == {"available": False}
         task.write_bytes(b"broken XML")
